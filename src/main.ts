@@ -20,6 +20,11 @@ if (process.env.NODE_ENV !== 'production' && envPath) {
 
 const logger = new Logger('Bootstrap');
 
+// Global BigInt JSON serialization support for Prisma BigInt fields
+(BigInt.prototype as any).toJSON = function () {
+  return this.toString();
+};
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function checkPortAvailability(port: number, host: string): Promise<boolean> {

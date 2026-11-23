@@ -167,6 +167,40 @@ export class CarpetsController {
     return this.carpetsService.deletePredefinedName(id);
   }
 
+  @ApiOperation({ summary: 'Shtrix-kod mavjudligini tekshirish (admin)' })
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @Get('check-barcode/:barcode')
+  async checkBarcode(@Param('barcode') barcode: string) {
+    const exists = await this.carpetsService.checkBarcodeExists(barcode);
+    return { exists };
+  }
+
+  @ApiOperation({ summary: 'Filter uchun faol gilam nomlarini olish' })
+  @Public()
+  @Get('filter/names')
+  async getFilterNames(@Query('kind') kind?: string) {
+    const data = await this.carpetsService.getFilterNames(kind);
+    return { success: true, data };
+  }
+
+  @ApiOperation({ summary: 'Filter uchun faol materiallarni olish' })
+  @Public()
+  @Get('filter/materials')
+  async getFilterMaterials(@Query('kind') kind?: string) {
+    const data = await this.carpetsService.getFilterMaterials(kind);
+    return { success: true, data };
+  }
+
+  @ApiOperation({ summary: 'Filter uchun faol o`lchamlarni olish' })
+  @Public()
+  @Get('filter/sizes')
+  async getFilterSizes(@Query('kind') kind?: string) {
+    const data = await this.carpetsService.getFilterSizes(kind);
+    return { success: true, data };
+  }
+
   @ApiOperation({ summary: 'Bitta gilamni olish' })
   @ApiResponse({ status: 200, description: "Gilam ma'lumoti." })
   @Public()
@@ -195,16 +229,6 @@ export class CarpetsController {
     @CurrentUser() user: CurrentUserPayload,
   ) {
     return this.carpetsService.create(dto, user.sub);
-  }
-
-  @ApiOperation({ summary: 'Shtrix-kod mavjudligini tekshirish (admin)' })
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN)
-  @Get('check-barcode/:barcode')
-  async checkBarcode(@Param('barcode') barcode: string) {
-    const exists = await this.carpetsService.checkBarcodeExists(barcode);
-    return { exists };
   }
 
   @ApiOperation({ summary: 'Gilamni tahrirlash (admin)' })
@@ -262,29 +286,5 @@ export class CarpetsController {
       userName,
       userEmail,
     });
-  }
-
-  @ApiOperation({ summary: 'Filter uchun faol gilam nomlarini olish' })
-  @Public()
-  @Get('filter/names')
-  async getFilterNames(@Query('kind') kind?: string) {
-    const data = await this.carpetsService.getFilterNames(kind);
-    return { success: true, data };
-  }
-
-  @ApiOperation({ summary: 'Filter uchun faol materiallarni olish' })
-  @Public()
-  @Get('filter/materials')
-  async getFilterMaterials(@Query('kind') kind?: string) {
-    const data = await this.carpetsService.getFilterMaterials(kind);
-    return { success: true, data };
-  }
-
-  @ApiOperation({ summary: 'Filter uchun faol o`lchamlarni olish' })
-  @Public()
-  @Get('filter/sizes')
-  async getFilterSizes(@Query('kind') kind?: string) {
-    const data = await this.carpetsService.getFilterSizes(kind);
-    return { success: true, data };
   }
 }

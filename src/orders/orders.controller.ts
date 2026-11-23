@@ -76,6 +76,65 @@ export class OrdersController {
     return this.ordersService.previewPromo(user.sub, dto);
   }
 
+  @ApiOperation({ summary: 'Admin Dashboard Metrics' })
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @Get('dashboard/metrics')
+  getDashboardMetrics() {
+    return this.ordersService.getDashboardMetrics();
+  }
+
+  @ApiOperation({ summary: 'Export Audit Logs as CSV' })
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @Get('audit-logs/export')
+  async exportAuditLogs(@Res() res: Response) {
+    const logs = await this.ordersService.getAuditLogs();
+
+    let csv = 'ID,Action,Who,When,IP,OldValue,NewValue,Reason,OrderID\n';
+    for (const log of logs) {
+      const row = [
+        log.id,
+        log.action,
+        log.who,
+        log.when.toISOString(),
+        log.ip || '',
+        (log.oldValue || '').replace(/"/g, '""'),
+        (log.newValue || '').replace(/"/g, '""'),
+        (log.reason || '').replace(/"/g, '""'),
+        log.orderId || '',
+      ];
+      csv += row.map((cell) => `"${cell}"`).join(',') + '\n';
+    }
+
+    res.setHeader('Content-Type', 'text/csv');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="audit-logs-${Date.now()}.csv"`,
+    );
+    res.send(csv);
+  }
+
+  @ApiOperation({ summary: 'Depozit sozlamalarini olish (admin only)' })
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @Get('settings/deposit')
+  getDepositSettings() {
+    return this.ordersService.getDepositSettings();
+  }
+
+  @ApiOperation({ summary: 'Depozit sozlamalarini yangilash (admin only)' })
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  @Put('settings/deposit')
+  updateDepositSettings(@Body() dto: any) {
+    return this.ordersService.updateDepositSettings(dto);
+  }
+
   @ApiOperation({ summary: 'Bitda buyurtmani ko`rish' })
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)
@@ -146,44 +205,6 @@ export class OrdersController {
     return this.ordersService.confirmRemainingPayment(id);
   }
 
-  @ApiOperation({ summary: 'Admin Dashboard Metrics' })
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN)
-  @Get('dashboard/metrics')
-  getDashboardMetrics() {
-    return this.ordersService.getDashboardMetrics();
-  }
-
-  @ApiOperation({ summary: 'Export Audit Logs as CSV' })
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN)
-  @Get('audit-logs/export')
-  async exportAuditLogs(@Res() res: Response) {
-    const logs = await this.ordersService.getAuditLogs();
-
-    let csv = 'ID,Action,Who,When,IP,OldValue,NewValue,Reason,OrderID\n';
-    for (const log of logs) {
-      const row = [
-        log.id,
-        log.action,
-        log.who,
-        log.when.toISOString(),
-        log.ip || '',
-        (log.oldValue || '').replace(/"/g, '""'),
-        (log.newValue || '').replace(/"/g, '""'),
-        (log.reason || '').replace(/"/g, '""'),
-        log.orderId || '',
-      ];
-      csv += row.map((val) => `"${val}"`).join(',') + '\n';
-    }
-
-    res.setHeader('Content-Type', 'text/csv');
-    res.setHeader('Content-Disposition', 'attachment; filename=audit-logs.csv');
-    return res.send(csv);
-  }
-
   @ApiOperation({
     summary: 'Metraj gilam kesilganligini tasdiqlash (admin only)',
   })
@@ -193,23 +214,5 @@ export class OrdersController {
   @Patch(':id/item/:itemId/cut')
   markItemAsCut(@Param('id') id: string, @Param('itemId') itemId: string) {
     return this.ordersService.markItemAsCut(id, itemId);
-  }
-
-  @ApiOperation({ summary: 'Depozit sozlamalarini olish (admin only)' })
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN)
-  @Get('settings/deposit')
-  getDepositSettings() {
-    return this.ordersService.getDepositSettings();
-  }
-
-  @ApiOperation({ summary: 'Depozit sozlamalarini yangilash (admin only)' })
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN)
-  @Put('settings/deposit')
-  updateDepositSettings(@Body() dto: any) {
-    return this.ordersService.updateDepositSettings(dto);
   }
 }
