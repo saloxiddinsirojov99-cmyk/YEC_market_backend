@@ -184,6 +184,7 @@ export function setupApp(app: INestApplication): void {
 
   const isProduction = process.env.NODE_ENV === 'production';
   const defaultAllowedOrigins = [
+    'https://yec-new-front.saloxiddinsirojov99.workers.dev',
     'https://yec-new-front.vercel.app',
     'https://yec-sallers.vercel.app',
     'https://yecmarket.uz',
