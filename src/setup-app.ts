@@ -183,11 +183,29 @@ export function setupApp(app: INestApplication): void {
   });
 
   const isProduction = process.env.NODE_ENV === 'production';
-  const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
-  const allowedOrigins = frontendUrl
+  const defaultAllowedOrigins = [
+    'https://yec-new-front.vercel.app',
+    'https://yec-sallers.vercel.app',
+    'https://yecmarket.uz',
+    'http://localhost:3000',
+    'http://localhost:3002',
+    'http://127.0.0.1:3000',
+    'http://127.0.0.1:3002',
+  ];
+  const envOrigins = [
+    process.env.FRONTEND_URL || '',
+    process.env.FRONTEND_PUBLIC_URL || '',
+    process.env.CORS_ORIGINS || '',
+  ]
+    .join(',')
     .split(',')
-    .map((url) => url.trim())
+    .map((url) => url.trim().replace(/\/+$/, ''))
     .filter(Boolean);
+
+  const allowedOrigins = new Set<string>([
+    ...defaultAllowedOrigins,
+    ...envOrigins,
+  ]);
 
   app.enableCors({
     origin: (origin, callback) => {
@@ -196,17 +214,19 @@ export function setupApp(app: INestApplication): void {
         return callback(null, true);
       }
 
-      // Allowed origins from FRONTEND_URL env
-      if (allowedOrigins.includes(origin)) {
+      const normalizedOrigin = origin.trim().replace(/\/+$/, '');
+
+      // Explicit allowlist (defaults + FRONTEND_URL / FRONTEND_PUBLIC_URL / CORS_ORIGINS)
+      if (allowedOrigins.has(normalizedOrigin)) {
         return callback(null, true);
       }
 
-      // In development, allow Expo Metro bundler and localhost
+      // In development, allow Expo Metro bundler and any local port
       if (!isProduction) {
         const isLocalDevOrigin =
-          origin.startsWith('http://localhost:') ||
-          origin.startsWith('http://127.0.0.1:') ||
-          origin.startsWith('exp://');
+          normalizedOrigin.startsWith('http://localhost:') ||
+          normalizedOrigin.startsWith('http://127.0.0.1:') ||
+          normalizedOrigin.startsWith('exp://');
         if (isLocalDevOrigin) {
           return callback(null, true);
         }
@@ -219,12 +239,16 @@ export function setupApp(app: INestApplication): void {
     allowedHeaders: [
       'Content-Type',
       'Authorization',
+      'Accept',
+      'Origin',
+      'X-Requested-With',
       'x-skip-refresh',
       'x-csrf-token',
       'x-client-platform',
       'x-platform',
     ],
     exposedHeaders: ['Content-Disposition'],
+    optionsSuccessStatus: 204,
   });
 
   app.useGlobalFilters(new HttpExceptionFilter());
