@@ -20,7 +20,7 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import { diskStorage, memoryStorage } from 'multer';
+import { memoryStorage } from 'multer';
 import { extname, join } from 'path';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -28,6 +28,7 @@ import { UserRole } from '../common/enums/user-role.enum';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { PrismaService } from '../prisma/prisma.service';
+import { R2StorageService } from '../common/services/r2-storage.service';
 import { resolveUploadsDir } from '../common/utils/uploads-path';
 
 const UPLOADS_DIR = resolveUploadsDir();
@@ -70,7 +71,10 @@ function validateImageMagicBytes(
 @ApiTags('Upload')
 @Controller('upload')
 export class UploadController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly r2Storage: R2StorageService,
+  ) {}
 
   @ApiOperation({ summary: 'Rasm yuklash (admin)' })
   @ApiBearerAuth()
@@ -93,13 +97,7 @@ export class UploadController {
   @Post('image')
   @UseInterceptors(
     FileInterceptor('file', {
-      storage: diskStorage({
-        destination: UPLOADS_DIR,
-        filename: (_req, file, cb) => {
-          const extension = extname(file.originalname);
-          cb(null, `${Date.now()}-${randomUUID()}${extension}`);
-        },
-      }),
+      storage: memoryStorage(),
       limits: {
         fileSize: 20 * 1024 * 1024,
       },
@@ -119,15 +117,30 @@ export class UploadController {
       },
     }),
   )
-  uploadImage(@UploadedFile() file: Express.Multer.File) {
-    if (!file) {
+  async uploadImage(@UploadedFile() file: Express.Multer.File) {
+    if (!file || !file.buffer) {
       throw new BadRequestException(
         'Fayl yuklanmadi. Iltimos, rasm faylini tanlang.',
       );
     }
+
+    const extension = extname(file.originalname) || '.jpg';
+    const filename = `${Date.now()}-${randomUUID()}${extension}`;
+
+    if (this.r2Storage.isEnabled()) {
+      await this.r2Storage.uploadFile(
+        `uploads/${filename}`,
+        file.buffer,
+        file.mimetype || 'image/jpeg',
+      );
+    } else {
+      const targetPath = join(UPLOADS_DIR, filename);
+      writeFileSync(targetPath, file.buffer);
+    }
+
     return {
-      filename: file.filename,
-      url: `/uploads/${file.filename}`,
+      filename,
+      url: `/uploads/${filename}`,
     };
   }
 
@@ -231,19 +244,36 @@ export class UploadController {
     const sanitizedOrderId = orderId.replace(/[^a-zA-Z0-9_-]/g, '');
     const safeFilename = `return-${sanitizedOrderId}-${Date.now()}-${randomUUID()}.${detectedFormat}`;
     const targetPath = join(UPLOADS_DIR, safeFilename);
+    const mimeMap: Record<string, string> = {
+      jpg: 'image/jpeg',
+      png: 'image/png',
+      webp: 'image/webp',
+    };
 
-    // 5. Write file with orphan cleanup guard
-    try {
-      writeFileSync(targetPath, file.buffer);
-    } catch {
-      if (existsSync(targetPath)) {
-        try {
-          unlinkSync(targetPath);
-        } catch {
-          // ignore cleanup error
-        }
+    // 5. Write file (R2 if enabled, otherwise local disk) with orphan cleanup guard
+    if (this.r2Storage.isEnabled()) {
+      try {
+        await this.r2Storage.uploadFile(
+          `uploads/${safeFilename}`,
+          file.buffer,
+          mimeMap[detectedFormat] ?? 'image/jpeg',
+        );
+      } catch {
+        throw new BadRequestException('Rasmni saqlashda xatolik yuz berdi.');
       }
-      throw new BadRequestException('Rasmni saqlashda xatolik yuz berdi.');
+    } else {
+      try {
+        writeFileSync(targetPath, file.buffer);
+      } catch {
+        if (existsSync(targetPath)) {
+          try {
+            unlinkSync(targetPath);
+          } catch {
+            // ignore cleanup error
+          }
+        }
+        throw new BadRequestException('Rasmni saqlashda xatolik yuz berdi.');
+      }
     }
 
     const fileUrl = `/uploads/${safeFilename}`;
@@ -265,7 +295,9 @@ export class UploadController {
       }
     } catch (dbError) {
       // Cleanup file if DB update fails
-      if (existsSync(targetPath)) {
+      if (this.r2Storage.isEnabled()) {
+        await this.r2Storage.deleteFile(`uploads/${safeFilename}`).catch(() => {});
+      } else if (existsSync(targetPath)) {
         try {
           unlinkSync(targetPath);
         } catch {

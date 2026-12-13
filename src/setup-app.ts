@@ -170,6 +170,23 @@ export function setupApp(app: INestApplication): void {
   app.use(urlencoded({ limit: '20mb', extended: true }));
   app.enableShutdownHooks();
 
+  const r2PublicUrl = (process.env.R2_PUBLIC_URL?.trim() || '').replace(
+    /\/+$/,
+    '',
+  );
+  if (r2PublicUrl) {
+    app.use('/uploads', (req: any, res: any, next: () => void) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return next();
+      }
+      const reqPath = String(req.url || '').replace(/^\/+/, '');
+      if (!reqPath || reqPath.includes('..')) {
+        return next();
+      }
+      return res.redirect(302, `${r2PublicUrl}/uploads/${reqPath}`);
+    });
+  }
+
   app.setGlobalPrefix('api/v1', {
     exclude: [
       { path: '', method: RequestMethod.GET },
