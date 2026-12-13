@@ -225,9 +225,7 @@ export class AuthController {
   @Get('google/callback')
   @UseGuards(GoogleAuthGuard)
   async googleAuthRedirect(@Req() req: Request, @Res() res: Response) {
-    const frontUrl =
-      this.configService.get<string>('FRONTEND_URL')?.replace(/\/$/, '') ??
-      'http://localhost:3002';
+    const frontUrl = this.resolveFrontendRedirectUrl();
 
     if (!req.user) {
       const loginUrl = new URL('/login', frontUrl);
@@ -311,6 +309,36 @@ export class AuthController {
     });
 
     return { message: 'Chiqish muvaffaqiyatli.' };
+  }
+
+  private resolveFrontendRedirectUrl(): string {
+    const isProduction =
+      this.configService.get<string>('NODE_ENV') === 'production';
+    const fallbackUrl = isProduction
+      ? 'https://yec-new-front.saloxiddinsirojov99.workers.dev'
+      : 'http://localhost:3002';
+
+    const candidates = [
+      this.configService.get<string>('FRONTEND_URL'),
+      this.configService.get<string>('FRONTEND_PUBLIC_URL'),
+    ]
+      .filter(Boolean)
+      .join(',')
+      .split(',')
+      .map((u) => u.trim().replace(/\/+$/, ''))
+      .filter(Boolean);
+
+    if (isProduction) {
+      const prodCandidate = candidates.find(
+        (u) =>
+          u.startsWith('https://') &&
+          !u.includes('localhost') &&
+          !u.includes('127.0.0.1'),
+      );
+      return prodCandidate ?? fallbackUrl;
+    }
+
+    return candidates[0] ?? fallbackUrl;
   }
 
   private getCookieOptions() {
