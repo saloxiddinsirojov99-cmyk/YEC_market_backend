@@ -10,6 +10,7 @@ import { PricingService } from '../carpets/pricing.service';
 import { TelegramUpdate } from './telegram.update';
 import { SearchService } from '../carpets/search.service';
 import { SimilarityService } from '../ai/services/similarity.service';
+import { CartService } from '../cart/cart.service';
 import { UserRole, CarpetInventoryStatus } from '@prisma/client';
 
 describe('TelegramSeller Concurrency, Security & Edge Cases', () => {
@@ -72,6 +73,7 @@ describe('TelegramSeller Concurrency, Security & Edge Cases', () => {
         { provide: PricingService, useValue: new PricingService() },
         { provide: SearchService, useValue: {} },
         { provide: SimilarityService, useValue: {} },
+        { provide: CartService, useValue: {} },
       ],
     }).compile();
 

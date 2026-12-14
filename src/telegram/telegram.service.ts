@@ -341,7 +341,7 @@ export class TelegramService
     photo: string | { source: string },
     caption: string,
     reply_markup?: any,
-  ) {
+  ): Promise<any> {
     // Protect against Telegram 1024-character caption limit
     const safeCaption =
       caption && caption.length > 1020
@@ -349,7 +349,7 @@ export class TelegramService
         : caption;
 
     try {
-      await this.bot.telegram.sendPhoto(chatId, photo, {
+      return await this.bot.telegram.sendPhoto(chatId, photo, {
         caption: safeCaption,
         parse_mode: 'HTML',
         reply_markup,
@@ -359,7 +359,7 @@ export class TelegramService
         `sendPhoto HTML xatolik (${maskChatId(chatId)}): ${e.message}. Fallback 1 (Plain caption)...`,
       );
       try {
-        await this.bot.telegram.sendPhoto(chatId, photo, {
+        return await this.bot.telegram.sendPhoto(chatId, photo, {
           caption: safeCaption.replace(/<[^>]*>/g, ''),
           reply_markup,
         });
@@ -367,8 +367,56 @@ export class TelegramService
         this.logger.warn(
           `sendPhoto yuklash xatolik (${maskChatId(chatId)}): ${e2.message}. Fallback 2 (Faqat matn)...`,
         );
-        await this.sendMessageSafe(chatId, safeCaption, reply_markup);
+        return await this.sendMessageSafe(chatId, safeCaption, reply_markup);
       }
+    }
+  }
+
+  async editPhotoMessageSafe(
+    chatId: string,
+    messageId: number,
+    photo: string | { source: string } | null,
+    caption: string,
+    reply_markup?: any,
+  ): Promise<any> {
+    const safeCaption =
+      caption && caption.length > 1020
+        ? `${caption.slice(0, 1015)}...`
+        : caption;
+
+    if (photo) {
+      try {
+        return await this.bot.telegram.editMessageMedia(
+          chatId,
+          messageId,
+          undefined,
+          {
+            type: 'photo',
+            media: photo,
+            caption: safeCaption,
+            parse_mode: 'HTML',
+          },
+          { reply_markup },
+        );
+      } catch (e: any) {
+        this.logger.warn(
+          `editMessageMedia failed (${maskChatId(chatId)}): ${e?.message}. Falling back to replace...`,
+        );
+      }
+    }
+
+    await this.deleteMessageSafe(chatId, messageId);
+    if (photo) {
+      return await this.sendPhoto(chatId, photo, safeCaption, reply_markup);
+    }
+    return await this.sendMessageSafe(chatId, safeCaption, reply_markup);
+  }
+
+  async deleteMessageSafe(chatId: string, messageId: number): Promise<void> {
+    try {
+      await this.bot.telegram.deleteMessage(chatId, messageId);
+    } catch {
+      // Ignore if message was already deleted or older than 48h
     }
   }
 

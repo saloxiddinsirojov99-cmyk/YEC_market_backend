@@ -29,6 +29,7 @@ model User {
   loyaltyPoints       Int                @default(0)
   loyaltyStatus       LoyaltyStatus      @default(BRONZE)
   carpetLikes         CarpetLike[]
+  cartItems           CartItem[]
   courierOrders       Order[]            @relation("CourierOrders")
   orders              Order[]            @relation("CustomerOrders")
   promoCodeUsages     PromoCodeUsage[]
@@ -109,6 +110,7 @@ model Carpet {
   returnRate     Decimal @default(0) @db.Decimal(5, 2)
 
   likedBy          CarpetLike[]
+  cartItems        CartItem[]
   category         Category?         @relation(fields: [categoryId], references: [id])
   orderItems       OrderItem[]
   rollInventories  RollInventory[]
@@ -196,6 +198,26 @@ model CarpetLike {
 
   @@unique([userId, carpetId])
   @@map("carpet_likes")
+}
+
+model CartItem {
+  id            String   @id @default(cuid())
+  userId        String
+  carpetId      String
+  quantity      Int      @default(1)
+  widthCm       Int?
+  lengthCm      Int?
+  size          String?
+  price         Decimal? @db.Decimal(10, 2)
+  originalPrice Decimal? @db.Decimal(10, 2)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  carpet        Carpet   @relation(fields: [carpetId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([carpetId])
+  @@map("cart_items")
 }
 
 model OrderItem {

@@ -6,6 +6,7 @@ import { TelegramService } from './telegram.service';
 import { TelegramWebhookController } from './telegram-webhook.controller';
 import { PrismaModule } from '../prisma/prisma.module';
 import { CarpetsModule } from '../carpets/carpets.module';
+import { CartModule } from '../cart/cart.module';
 import { AiModule } from '../ai/ai.module';
 import { BaskoModule } from '../basko/basko.module';
 import { TelegramSellerService } from './telegram-seller.service';
@@ -48,6 +49,7 @@ import { TelegramSellerService } from './telegram-seller.service';
     }),
     PrismaModule,
     CarpetsModule,
+    CartModule,
     AiModule,
     BaskoModule,
   ],

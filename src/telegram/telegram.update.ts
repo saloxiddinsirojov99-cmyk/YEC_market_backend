@@ -12,6 +12,7 @@ import { formatOrderNumber } from '../common/utils/order-number';
 import { verifyTelegramUserJoinToken } from '../common/utils/telegram-link-token';
 import { SimilarityService } from '../ai/services/similarity.service';
 import { SearchService } from '../carpets/search.service';
+import { CartService } from '../cart/cart.service';
 import {
   TELEGRAM_BUTTONS,
   SELLER_BUTTONS,
@@ -90,12 +91,25 @@ export class TelegramUpdate {
   private readonly pendingReturnApprovals = new Map<string, string>();
   private readonly sellerInviteTokenTtlMs = 1000 * 60 * 60 * 24;
   private readonly activePhotoSearchChats = new Set<string>();
+  private readonly activeResultMsgIds = new Map<string, number>();
+  private readonly activeCodeListCache = new Map<
+    string,
+    {
+      label: string;
+      categoryId?: string;
+      name?: string;
+      codes: Array<{ code: string; count: number }>;
+      page: number;
+    }
+  >();
   // Active user search queries and filter selections
   private readonly userSearchState = new Map<
     string,
     {
       query: string;
       categoryId?: string;
+      nameQuery?: string;
+      designCode?: string;
       shape?: string;
       size?: string;
       minPrice?: number;
@@ -121,8 +135,33 @@ export class TelegramUpdate {
     private readonly telegramService: TelegramService,
     private readonly similarityService: SimilarityService,
     private readonly searchService: SearchService,
+    private readonly cartService: CartService,
     private readonly telegramSellerService: TelegramSellerService,
   ) {}
+
+  private getFrontendBaseUrl(): string {
+    const candidates = [
+      process.env.FRONTEND_PUBLIC_URL,
+      process.env.FRONTEND_URL,
+    ]
+      .filter(Boolean)
+      .join(',')
+      .split(',')
+      .map((u) => u.trim().replace(/\/+$/, ''))
+      .filter(Boolean);
+
+    const httpsProd = candidates.find(
+      (u) => /^https:\/\//i.test(u) && !/localhost|127\.0\.0\.1|yecmarket\.uz/i.test(u),
+    );
+    return httpsProd || 'https://yec-new-front.saloxiddinsirojov99.workers.dev';
+  }
+
+  private getR2BaseUrl(): string {
+    return (
+      process.env.R2_PUBLIC_URL?.trim() ||
+      'https://pub-2f1daf6d3e1b4227ae03656d14e2cccb.r2.dev'
+    ).replace(/\/+$/, '');
+  }
 
   private getTelegramLinkSecret(): string {
     const tokenSecret = process.env.TELEGRAM_LINK_SECRET?.trim();
@@ -1648,17 +1687,20 @@ export class TelegramUpdate {
         if (handled) return;
       }
 
-    // Allow search/filter/like callbacks for all users
+    // Allow search/filter/like/cart callbacks for all users
     const isSearchCallback =
       data.startsWith('search_') ||
       data.startsWith('filter_') ||
       data.startsWith('like_') ||
-      data.startsWith('similar_') ||
+      data.startsWith('cart_') ||
       data.startsWith('settings_') ||
       data.startsWith('sel_name:') ||
       data.startsWith('names_p:') ||
       data.startsWith('cat_pick:') ||
       data.startsWith('cat_p:') ||
+      data.startsWith('code_pick:') ||
+      data.startsWith('codes_p:') ||
+      data === 'codes_back' ||
       data.startsWith('nav_');
 
     const isCustomerCallback =
@@ -1676,9 +1718,7 @@ export class TelegramUpdate {
       const encoded = data.replace('sel_name:', '');
       const name = decodeURIComponent(encoded);
       this.clearSearchState(chatId);
-      const state = { query: name, page: 1 };
-      this.userSearchState.set(chatId, state);
-      await this.renderSearchResults(ctx, state);
+      await this.showDesignCodesForFilter(ctx, { name }, 1);
       return;
     }
 
@@ -1691,9 +1731,7 @@ export class TelegramUpdate {
     if (data.startsWith('cat_pick:')) {
       const catId = data.replace('cat_pick:', '');
       this.clearSearchState(chatId);
-      const state = { query: '', categoryId: catId, page: 1 };
-      this.userSearchState.set(chatId, state);
-      await this.renderSearchResults(ctx, state);
+      await this.showDesignCodesForFilter(ctx, { categoryId: catId }, 1);
       return;
     }
 
@@ -1703,14 +1741,78 @@ export class TelegramUpdate {
       return;
     }
 
+    if (data.startsWith('codes_p:')) {
+      const p = parseInt(data.replace('codes_p:', ''), 10) || 1;
+      await this.renderCachedCodePage(ctx, p);
+      return;
+    }
+
+    if (data === 'codes_back') {
+      const prevMsgId = this.activeResultMsgIds.get(chatId);
+      if (prevMsgId) {
+        await this.telegramService.deleteMessageSafe(chatId, prevMsgId);
+        this.activeResultMsgIds.delete(chatId);
+      }
+      const cached = this.activeCodeListCache.get(chatId);
+      if (cached) {
+        await this.renderCachedCodePage(ctx, cached.page, true);
+      } else {
+        await this.showSearchMenu(ctx);
+      }
+      return;
+    }
+
+    if (data.startsWith('code_pick:')) {
+      const idx = parseInt(data.replace('code_pick:', ''), 10);
+      const cached = this.activeCodeListCache.get(chatId);
+      const picked = Number.isInteger(idx) ? cached?.codes[idx] : undefined;
+      if (!cached || !picked) {
+        await this.showSearchMenu(ctx);
+        return;
+      }
+      // Remove the code selection menu message so chat stays clean
+      const cbMsgId = (ctx as any).callbackQuery?.message?.message_id;
+      if (cbMsgId) {
+        await this.telegramService.deleteMessageSafe(chatId, cbMsgId);
+      }
+      const state = {
+        query: '',
+        categoryId: cached.categoryId,
+        nameQuery: cached.name,
+        designCode: picked.code,
+        page: 1,
+      };
+      this.userSearchState.set(chatId, state);
+      await this.renderSearchResults(ctx, state);
+      return;
+    }
+
     if (data === 'nav_search_menu') {
       this.clearSearchState(chatId);
+      const prevMsgId = this.activeResultMsgIds.get(chatId);
+      if (prevMsgId) {
+        await this.telegramService.deleteMessageSafe(chatId, prevMsgId);
+        this.activeResultMsgIds.delete(chatId);
+      }
+      const cbMsgId = (ctx as any).callbackQuery?.message?.message_id;
+      if (cbMsgId) {
+        await this.telegramService.deleteMessageSafe(chatId, cbMsgId);
+      }
       await this.showSearchMenu(ctx);
       return;
     }
 
     if (data === 'nav_main_menu') {
       this.clearSearchState(chatId);
+      const prevMsgId = this.activeResultMsgIds.get(chatId);
+      if (prevMsgId) {
+        await this.telegramService.deleteMessageSafe(chatId, prevMsgId);
+        this.activeResultMsgIds.delete(chatId);
+      }
+      const cbMsgId = (ctx as any).callbackQuery?.message?.message_id;
+      if (cbMsgId) {
+        await this.telegramService.deleteMessageSafe(chatId, cbMsgId);
+      }
       await this.showMainMenu(ctx);
       return;
     }
@@ -1721,16 +1823,16 @@ export class TelegramUpdate {
       return;
     }
 
+    if (data.startsWith('cart_add_')) {
+      const carpetId = data.replace('cart_add_', '');
+      await this.handleCartAdd(ctx, carpetId);
+      return;
+    }
+
     // Handle search-related callbacks first
     if (data.startsWith('like_toggle_')) {
       const carpetId = data.replace('like_toggle_', '');
       await this.handleLikeToggle(ctx, carpetId);
-      return;
-    }
-
-    if (data.startsWith('similar_search_')) {
-      const carpetId = data.replace('similar_search_', '');
-      await this.handleSimilarSearch(ctx, carpetId);
       return;
     }
 
@@ -3234,6 +3336,7 @@ export class TelegramUpdate {
         sizeDisplay !== '0x0' ? sizeDisplay : null,
       );
 
+      const frontUrl = this.getFrontendBaseUrl();
       const msg =
         `✨ <b>${carpet.name}</b> ✨\n\n` +
         `📂 <b>Kategoriya:</b> ${carpet.categoryName || "Noma'lum"}\n` +
@@ -3241,34 +3344,29 @@ export class TelegramUpdate {
         `🧵 <b>Material:</b> ${carpet.material || "Noma'lum"}\n` +
         `📍 <b>O'lchami:</b> ${sizeDisplay}\n` +
         `📦 <b>Zaxirada:</b> ${stock} ta\n\n` +
-        `🔗 <a href="https://yecmarket.uz/carpets/${carpet.id}">Veb-saytda ko'rish</a>`;
+        `🔗 <a href="${frontUrl}/carpets/${carpet.id}">Veb-saytda ko'rish</a>`;
 
       const inlineKeyboard = {
         reply_markup: {
           inline_keyboard: [
             [
               {
-                text: "🛒 Saytda ko'rish",
-                url: `https://yecmarket.uz/carpets/${carpet.id}`,
+                text: "🌐 Sayt orqali ko'rish",
+                url: `${frontUrl}/carpets/${carpet.id}`,
               },
             ],
           ],
         },
       };
 
-      const image = carpet.images?.[0]?.trim() || '';
-      if (image) {
-        const photoInput = this.resolveCarpetPhoto(image);
-        if (photoInput) {
-          await this.telegramService.sendPhoto(
-            ctx.chat!.id.toString(),
-            photoInput,
-            msg,
-            inlineKeyboard.reply_markup,
-          );
-        } else {
-          await ctx.reply(msg, { parse_mode: 'HTML', ...inlineKeyboard });
-        }
+      const photoInput = this.resolveBestCarpetPhoto(carpet.images);
+      if (photoInput) {
+        await this.telegramService.sendPhoto(
+          ctx.chat!.id.toString(),
+          photoInput,
+          msg,
+          inlineKeyboard.reply_markup,
+        );
       } else {
         await ctx.reply(msg, { parse_mode: 'HTML', ...inlineKeyboard });
       }
@@ -3410,6 +3508,17 @@ export class TelegramUpdate {
     const message = (ctx as any).message;
     if (!message || !message.contact) return;
 
+    if (
+      ctx.from?.id &&
+      message.contact.user_id &&
+      Number(message.contact.user_id) !== Number(ctx.from.id)
+    ) {
+      await ctx.reply(
+        "❌ Faqat o'zingizning Telegram hisobingizga bog'langan telefon raqamini yuborishingiz mumkin.",
+      );
+      return;
+    }
+
     const phone = message.contact.phone_number || '';
     const chatId = ctx.chat!.id.toString();
     const username = ctx.from?.username || '';
@@ -3448,8 +3557,9 @@ export class TelegramUpdate {
         });
       });
 
+      const frontUrl = this.getFrontendBaseUrl();
       await ctx.reply(
-        `✅ Salom, <b>${user.name}</b>!\n\nTelefon raqamingiz bo'yicha profilingiz botga muvaffaqiyatli bog'landi! Endi yecmarket.uz saytiga qaytib buyurtmani rasmiylashtirishingiz mumkin.`,
+        `✅ Salom, <b>${user.name}</b>!\n\nTelefon raqamingiz bo'yicha profilingiz botga muvaffaqiyatli bog'landi! Endi saytga qaytib buyurtmani rasmiylashtirishingiz mumkin.`,
         {
           parse_mode: 'HTML',
           reply_markup: {
@@ -3459,8 +3569,9 @@ export class TelegramUpdate {
         },
       );
     } else {
+      const frontUrl = this.getFrontendBaseUrl();
       await ctx.reply(
-        `❌ Kechirasiz, ${standardPhone} raqami bilan saytimizda ro'yxatdan o'tgan foydalanuvchi topilmadi.\n\nIltimos, avval saytimizdan (yecmarket.uz) aynan shu raqam bilan ro'yxatdan o'ting, so'ngra botga qaytib qayta urinib ko'ring.`,
+        `❌ Kechirasiz, ${standardPhone} raqami bilan saytimizda ro'yxatdan o'tgan foydalanuvchi topilmadi.\n\nIltimos, avval saytimizda (${frontUrl}) aynan shu raqam bilan ro'yxatdan o'ting, so'ngra botga qaytib qayta urinib ko'ring.`,
       );
     }
   }
@@ -3595,39 +3706,12 @@ export class TelegramUpdate {
         }
 
         const inlineKeyboard = {
-          reply_markup: {
-            inline_keyboard: [
-              [
-                {
-                  text: '🛒 Sotib olish',
-                  url: `https://yecmarket.uz/carpets/${dbCarpet.id}`,
-                },
-                {
-                  text: isLiked ? '❤️ Saqlangan' : '🖤 Saqlash',
-                  callback_data: `like_toggle_${dbCarpet.id}`,
-                },
-              ],
-              [
-                {
-                  text: '📤 Ulashish',
-                  url: `https://t.me/share/url?url=https://yecmarket.uz/carpets/${dbCarpet.id}&text=${encodeURIComponent('YEC Marketda ajoyib gilam topdim: ' + dbCarpet.name)}`,
-                },
-                {
-                  text: "🔍 O'xshashlar",
-                  callback_data: `similar_search_${dbCarpet.id}`,
-                },
-              ],
-              [
-                {
-                  text: '📞 Operator',
-                  url: 'https://t.me/Saloxiddin_977',
-                },
-              ],
-            ],
-          },
+          reply_markup: this.buildProductCardKeyboard(dbCarpet.id, isLiked),
         };
 
-        const photoInput = this.resolveCarpetPhoto(res.image);
+        const photoInput = this.resolveBestCarpetPhoto(
+          dbCarpet.images?.length ? dbCarpet.images : [res.image],
+        );
         if (photoInput) {
           await this.telegramService.sendPhoto(
             ctx.chat!.id.toString(),
@@ -3737,26 +3821,16 @@ export class TelegramUpdate {
       const backendLocal = join(process.cwd(), 'public', withoutLeading);
       if (existsSync(backendLocal)) return { source: backendLocal };
 
-      // 3. Resolve a publicly reachable HTTP(S) URL.
-      // FRONTEND_PUBLIC_URL — dedicated env var for public image base (highest priority)
-      const publicBase =
-        pickPublicUrl(process.env.FRONTEND_PUBLIC_URL) ||
-        pickPublicUrl(process.env.FRONTEND_URL) ||
-        pickPublicUrl(process.env.APP_URL) ||
-        pickPublicUrl(process.env.BACKEND_URL);
-
-      if (publicBase) {
-        return `${publicBase}/${withoutLeading}`;
+      // 3. For collection images, always use Cloudflare R2 CDN public URL
+      if (withoutLeading.startsWith('images/collections/')) {
+        return `${this.getR2BaseUrl()}/${withoutLeading}`;
       }
 
-      this.logger.warn(
-        `resolveCarpetPhoto: cannot build public URL for "${withoutLeading}". ` +
-        `Set FRONTEND_PUBLIC_URL (e.g. https://yecmarket.uz) in backend .env or Render env vars.`,
-      );
-      return null;
+      // 4. Other static frontend assets
+      return `${this.getFrontendBaseUrl()}/${withoutLeading}`;
     }
 
-    // For uploads/ paths — try local file first, then backend URL
+    // For uploads/ paths — try local file first, then R2 CDN URL
     const relativePath = withoutLeading.startsWith('uploads/')
       ? withoutLeading
       : `uploads/${withoutLeading}`;
@@ -3766,26 +3840,20 @@ export class TelegramUpdate {
       return { source: localPath };
     }
 
-    // Build public URL: backend serves /uploads/ via /api/v1/uploads route or static
-    const backendBase =
-      pickPublicUrl(process.env.BACKEND_URL) ||
-      pickPublicUrl(process.env.APP_URL);
+    return `${this.getR2BaseUrl()}/${relativePath}`;
+  }
 
-    if (backendBase) {
-      if (normalized.startsWith('/')) {
-        return `${backendBase}${normalized}`;
+  private resolveBestCarpetPhoto(
+    images?: Array<string | null | undefined>,
+  ): string | { source: string } | null {
+    if (Array.isArray(images)) {
+      for (const img of images) {
+        if (!img) continue;
+        const resolved = this.resolveCarpetPhoto(img);
+        if (resolved) return resolved;
       }
-      if (normalized.startsWith('uploads/')) {
-        return `${backendBase}/${normalized}`;
-      }
-      return `${backendBase}/uploads/${normalized}`;
     }
-
-    this.logger.warn(
-      `resolveCarpetPhoto: cannot build upload URL for "${withoutLeading}". ` +
-      `Set BACKEND_URL (e.g. https://yec-market-backend.onrender.com) in Render env vars.`,
-    );
-    return null;
+    return `${this.getFrontendBaseUrl()}/images/placeholder-carpet.svg`;
   }
 
 
@@ -4589,28 +4657,34 @@ export class TelegramUpdate {
         firstCarpetSize,
       );
 
+      const frontUrl = this.getFrontendBaseUrl();
       const msg =
         `✨ <b>${carpet.name}</b> ✨\n\n` +
         `📂 <b>Kategoriya:</b> ${carpet.category?.name || "Noma'lum"}\n` +
         `💰 <b>Narxi:</b> ${formattedPrice}\n` +
         `📍 <b>O'lchamlari:</b> ${sizesList}\n` +
         `📦 <b>Zaxirada:</b> ${stockCount} dona\n\n` +
-        `🔗 <a href="https://yecmarket.uz/carpets/${carpet.id}">Veb-saytda ko'rish</a>`;
+        `🔗 <a href="${frontUrl}/carpets/${carpet.id}">Veb-saytda ko'rish</a>`;
 
       const inlineKeyboard = {
         inline_keyboard: [
           [
             {
               text: '🛒 Sotib olish',
-              url: `https://yecmarket.uz/carpets/${carpet.id}`,
+              callback_data: `cart_add_${carpet.id}`,
             },
             { text: "❌ O'chirish", callback_data: `like_toggle_${carpet.id}` },
+          ],
+          [
+            {
+              text: "🌐 Sayt orqali ko'rish",
+              url: `${frontUrl}/carpets/${carpet.id}`,
+            },
           ],
         ],
       };
 
-      const image = carpet.images?.[0]?.trim() || '';
-      const photoInput = this.resolveCarpetPhoto(image);
+      const photoInput = this.resolveBestCarpetPhoto(carpet.images);
       if (photoInput) {
         await this.telegramService.sendPhoto(
           chatId,
@@ -4648,7 +4722,7 @@ export class TelegramUpdate {
         { text: '📦 Mening buyurtmalarim', callback_data: 'settings_orders' },
         { text: '🏢 Filiallar', callback_data: 'settings_branches' },
       ],
-      [{ text: '🌐 YEC Market sayti', url: 'https://yecmarket.uz' }],
+      [{ text: '🌐 YEC Market sayti', url: this.getFrontendBaseUrl() }],
     ];
 
     await ctx.reply(msg, {
@@ -4659,11 +4733,223 @@ export class TelegramUpdate {
     });
   }
 
+  private buildProductCardKeyboard(
+    carpetId: string,
+    isLiked: boolean,
+    carpetName = 'YEC Market gilami',
+    pager?: { page: number; totalPages: number; hasBackToCodes: boolean },
+  ) {
+    const frontUrl = this.getFrontendBaseUrl();
+    const productUrl = `${frontUrl}/carpets/${carpetId}`;
+    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(productUrl)}&text=${encodeURIComponent(`YEC Marketda ajoyib gilam topdim: ${carpetName}`)}`;
+
+    const inline_keyboard: any[][] = [
+      [
+        { text: '🛒 Sotib olish', callback_data: `cart_add_${carpetId}` },
+        {
+          text: isLiked ? '❤️ Saqlangan' : '🖤 Saqlash',
+          callback_data: `like_toggle_${carpetId}`,
+        },
+      ],
+      [
+        { text: '📤 Ulashish', url: shareUrl },
+        { text: "🌐 Sayt orqali ko'rish", url: productUrl },
+      ],
+      [{ text: '📞 Operator', url: 'https://t.me/Saloxiddin_977' }],
+    ];
+
+    if (pager && pager.totalPages > 1) {
+      const navRow: any[] = [];
+      if (pager.page > 1) {
+        navRow.push({ text: '◀️ Oldingi', callback_data: 'search_page_prev' });
+      }
+      navRow.push({
+        text: `${pager.page}/${pager.totalPages}`,
+        callback_data: 'noop_page',
+      });
+      if (pager.page < pager.totalPages) {
+        navRow.push({ text: 'Keyingi ▶️', callback_data: 'search_page_next' });
+      }
+      inline_keyboard.push(navRow);
+    }
+
+    if (pager?.hasBackToCodes) {
+      inline_keyboard.push([
+        { text: '⬅️ Kodlarga qaytish', callback_data: 'codes_back' },
+        { text: '🏠 Asosiy menyu', callback_data: 'nav_main_menu' },
+      ]);
+    }
+
+    return { inline_keyboard };
+  }
+
+  private async showDesignCodesForFilter(
+    ctx: Context,
+    filter: { categoryId?: string; name?: string },
+    page = 1,
+  ) {
+    const chatId = ctx.chat?.id.toString();
+    if (!chatId) return;
+
+    const where: Prisma.CarpetWhereInput = {
+      isArchived: false,
+      ...(filter.categoryId ? { categoryId: filter.categoryId } : {}),
+      ...(filter.name
+        ? { name: { equals: filter.name, mode: 'insensitive' } }
+        : {}),
+    };
+
+    const carpets = await this.prisma.carpet.findMany({
+      where,
+      select: {
+        designCode: true,
+        uniqueCode: true,
+        category: { select: { name: true } },
+      },
+      orderBy: [{ designCode: 'asc' }, { uniqueCode: 'asc' }],
+      take: 1000,
+    });
+
+    const codeCounts = new Map<string, number>();
+    for (const c of carpets) {
+      const code = (c.designCode || c.uniqueCode || '').trim();
+      if (!code) continue;
+      codeCounts.set(code, (codeCounts.get(code) || 0) + 1);
+    }
+
+    const codes = Array.from(codeCounts.entries()).map(([code, count]) => ({
+      code,
+      count,
+    }));
+
+    const label = filter.name
+      ? filter.name
+      : carpets[0]?.category?.name || 'Kategoriya';
+
+    if (codes.length === 0) {
+      const msg = `🔍 <b>${escapeHtml(label)}</b> bo'yicha gilam kodlari topilmadi.`;
+      const reply_markup = {
+        inline_keyboard: [
+          [
+            { text: '⬅️ Qidiruv menyusi', callback_data: 'nav_search_menu' },
+            { text: '🏠 Asosiy menyu', callback_data: 'nav_main_menu' },
+          ],
+        ],
+      };
+      if ((ctx as any).callbackQuery) {
+        try {
+          await ctx.editMessageText(msg, { parse_mode: 'HTML', reply_markup });
+          return;
+        } catch {}
+      }
+      await ctx.reply(msg, { parse_mode: 'HTML', reply_markup });
+      return;
+    }
+
+    this.activeCodeListCache.set(chatId, {
+      label,
+      categoryId: filter.categoryId,
+      name: filter.name,
+      codes,
+      page,
+    });
+
+    await this.renderCachedCodePage(ctx, page);
+  }
+
+  private async renderCachedCodePage(
+    ctx: Context,
+    page = 1,
+    forceNew = false,
+  ) {
+    const chatId = ctx.chat?.id.toString();
+    if (!chatId) return;
+    const cached = this.activeCodeListCache.get(chatId);
+    if (!cached) {
+      await this.showSearchMenu(ctx);
+      return;
+    }
+
+    const pageSize = 10;
+    const totalPages = Math.ceil(cached.codes.length / pageSize) || 1;
+    const currentPage = Math.max(1, Math.min(page, totalPages));
+    cached.page = currentPage;
+    const startIdx = (currentPage - 1) * pageSize;
+    const slice = cached.codes.slice(startIdx, startIdx + pageSize);
+
+    const inline_keyboard: any[][] = [];
+    for (let i = 0; i < slice.length; i += 2) {
+      const row: any[] = [
+        {
+          text:
+            slice[i].count > 1
+              ? `${slice[i].code} (${slice[i].count})`
+              : slice[i].code,
+          callback_data: `code_pick:${startIdx + i}`,
+        },
+      ];
+      if (slice[i + 1]) {
+        row.push({
+          text:
+            slice[i + 1].count > 1
+              ? `${slice[i + 1].code} (${slice[i + 1].count})`
+              : slice[i + 1].code,
+          callback_data: `code_pick:${startIdx + i + 1}`,
+        });
+      }
+      inline_keyboard.push(row);
+    }
+
+    const pagerRow: any[] = [];
+    if (currentPage > 1) {
+      pagerRow.push({
+        text: '◀️ Oldingi',
+        callback_data: `codes_p:${currentPage - 1}`,
+      });
+    }
+    if (currentPage < totalPages) {
+      pagerRow.push({
+        text: 'Keyingi ▶️',
+        callback_data: `codes_p:${currentPage + 1}`,
+      });
+    }
+    if (pagerRow.length > 0) inline_keyboard.push(pagerRow);
+
+    inline_keyboard.push([
+      {
+        text: cached.name ? '⬅️ Nomlarga qaytish' : '⬅️ Kategoriyalarga qaytish',
+        callback_data: cached.name ? 'names_p:1' : 'cat_p:1',
+      },
+      { text: '🏠 Asosiy menyu', callback_data: 'nav_main_menu' },
+    ]);
+
+    const msg =
+      `🔢 <b>${escapeHtml(cached.label)} — gilam kodini tanlang:</b>\n` +
+      `Jami: <b>${cached.codes.length} ta</b> kod | Sahifa: <b>${currentPage}/${totalPages}</b>`;
+
+    if (!forceNew && (ctx as any).callbackQuery) {
+      try {
+        await ctx.editMessageText(msg, {
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard },
+        });
+        return;
+      } catch {}
+    }
+
+    await ctx.reply(msg, {
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard },
+    });
+  }
+
   private async renderSearchResults(
     ctx: Context,
     state: {
       query: string;
       categoryId?: string;
+      nameQuery?: string;
+      designCode?: string;
       shape?: string;
       size?: string;
       minPrice?: number;
@@ -4676,54 +4962,113 @@ export class TelegramUpdate {
     },
   ) {
     const chatId = ctx.chat!.id.toString();
-    const searchOptions = {
-      categoryId: state.categoryId,
-      shape: state.shape,
-      size: state.size,
-      minPrice: state.minPrice,
-      maxPrice: state.maxPrice,
-      material: state.material,
-      onlyAvailable: state.onlyAvailable,
-      onlyPromo: state.onlyPromo,
-      onlyNew: state.onlyNew,
-      page: state.page,
-      limit: 5,
-    };
 
     let results: any[] = [];
     let totalCount = 0;
-    try {
-      const searchRes = await this.searchService.search(
-        state.query,
-        searchOptions,
-      );
-      results = searchRes.results;
-      totalCount = searchRes.totalCount;
-    } catch (err: any) {
-      this.logger.error(
-        `SearchService error for query "${state.query}": ${err?.message || err}`,
-      );
-      await ctx.reply(
-        "🔍 Qidiruv xizmatida vaqtincha nosozlik yuz berdi. Iltimos, birozdan so'ng qayta urinib ko'ring.",
-      );
-      return;
+
+    if (state.designCode) {
+      const where: Prisma.CarpetWhereInput = {
+        isArchived: false,
+        ...(state.categoryId ? { categoryId: state.categoryId } : {}),
+        ...(state.nameQuery
+          ? { name: { equals: state.nameQuery, mode: 'insensitive' } }
+          : {}),
+        OR: [
+          { designCode: { equals: state.designCode, mode: 'insensitive' } },
+          { uniqueCode: { equals: state.designCode, mode: 'insensitive' } },
+        ],
+      };
+
+      totalCount = await this.prisma.carpet.count({ where });
+      const skip = Math.max(0, (state.page - 1) * 1);
+      const rows = await this.prisma.carpet.findMany({
+        where,
+        include: {
+          category: true,
+          inventoryItems: {
+            where: { inventoryStatus: CarpetInventoryStatus.ACTIVE },
+          },
+          rollInventories: true,
+        },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take: 1,
+      });
+
+      results = rows.map((c) => {
+        const sizes =
+          c.type === 'ROLL'
+            ? c.rollInventories.map((r) => ({
+                widthCm: r.widthCm,
+                lengthCm: r.currentLengthCm,
+                stock: r.currentLengthCm > 0 ? 1 : 0,
+                sizeStr: `${r.widthCm}x${r.currentLengthCm}`,
+              }))
+            : c.inventoryItems.map((i) => ({
+                widthCm: Math.round(i.widthMm / 10),
+                lengthCm: Math.round(i.lengthMm / 10),
+                stock: 1,
+                sizeStr:
+                  i.size ||
+                  `${Math.round(i.widthMm / 10)}x${Math.round(i.lengthMm / 10)}`,
+              }));
+        return {
+          id: c.id,
+          name: c.name,
+          categoryName: c.category?.name,
+          designCode: c.designCode,
+          uniqueCode: c.uniqueCode,
+          price: Number(c.price),
+          discountPercent: c.discountPercent,
+          type: c.type,
+          material: c.material,
+          description: c.description,
+          images: c.images,
+          sizes,
+        };
+      });
+    } else {
+      const searchOptions = {
+        categoryId: state.categoryId,
+        shape: state.shape,
+        size: state.size,
+        minPrice: state.minPrice,
+        maxPrice: state.maxPrice,
+        material: state.material,
+        onlyAvailable: state.onlyAvailable,
+        onlyPromo: state.onlyPromo,
+        onlyNew: state.onlyNew,
+        page: state.page,
+        limit: 1,
+      };
+
+      try {
+        const searchRes = await this.searchService.search(
+          state.query,
+          searchOptions,
+        );
+        results = searchRes.results;
+        totalCount = searchRes.totalCount;
+      } catch (err: any) {
+        this.logger.error(
+          `SearchService error for query "${state.query}": ${err?.message || err}`,
+        );
+        await ctx.reply(
+          "🔍 Qidiruv xizmatida vaqtincha nosozlik yuz berdi. Iltimos, birozdan so'ng qayta urinib ko'ring.",
+        );
+        return;
+      }
     }
 
     if (results.length === 0) {
-      const safeQuery = escapeHtml(state.query || 'Filtrlar');
+      const safeQuery = escapeHtml(state.designCode || state.query || 'Filtrlar');
       const msg = `🔍 "<b>${safeQuery}</b>" bo'yicha hech qanday gilam topilmadi.`;
-      const hasFilters =
-        state.categoryId ||
-        state.shape ||
-        state.size ||
-        state.minPrice ||
-        state.maxPrice ||
-        state.material ||
-        state.onlyPromo ||
-        state.onlyNew;
-      const inline_keyboard = hasFilters
-        ? [[{ text: '❌ Filtrlarni tozalash', callback_data: 'filter_clear' }]]
-        : [];
+      const inline_keyboard = [
+        [
+          { text: '⬅️ Qidiruv menyusi', callback_data: 'nav_search_menu' },
+          { text: '🏠 Asosiy menyu', callback_data: 'nav_main_menu' },
+        ],
+      ];
 
       await ctx.reply(msg, {
         parse_mode: 'HTML',
@@ -4732,173 +5077,198 @@ export class TelegramUpdate {
       return;
     }
 
-    for (const carpet of results) {
-      try {
-        const stockCount = carpet.sizes.reduce(
-          (sum: number, s: any) => sum + s.stock,
-          0,
-        );
-        // widthCm and lengthCm are already in centimeters (mm / 10)
-        // Display as meters: cm / 100
-        const sizesList =
-          carpet.sizes
-            .map((s: any) => {
-              // sizes are stored as cm, show as e.g. "200x300" or "2x3m"
-              const wCm = s.widthCm;
-              const lCm = s.lengthCm;
-              if (wCm >= 100 || lCm >= 100) {
-                // Already in cm (e.g. 200cm x 300cm) → show as "200x300 sm"
-                return `${wCm}x${lCm} sm`;
-              }
-              // Small values likely already meters representation
-              return `${wCm}x${lCm}`;
-            })
-            .join(', ') || "Noma'lum";
+    const carpet = results[0];
+    const totalPages = Math.max(1, totalCount);
+    try {
+      const stockCount = carpet.sizes.reduce(
+        (sum: number, s: any) => sum + s.stock,
+        0,
+      );
+      const sizesList =
+        carpet.sizes
+          .map((s: any) => {
+            const wCm = s.widthCm;
+            const lCm = s.lengthCm;
+            if (wCm >= 100 || lCm >= 100) {
+              return `${wCm}x${lCm} sm`;
+            }
+            return `${wCm}x${lCm}`;
+          })
+          .join(', ') || "Noma'lum";
 
-        const priceText = this.formatBotCarpetPrice(
-          carpet.price,
-          carpet.discountPercent,
-          carpet.type,
-          carpet.sizes?.[0]?.sizeStr || null,
-        );
+      const priceText = this.formatBotCarpetPrice(
+        carpet.price,
+        carpet.discountPercent,
+        carpet.type,
+        carpet.sizes?.[0]?.sizeStr || null,
+      );
 
-        const safeCarpetName = escapeHtml(carpet.name);
-        const safeCatName = escapeHtml(carpet.categoryName || "Noma'lum");
-        const safeCode = escapeHtml(carpet.designCode || carpet.uniqueCode);
-        const safeMaterial = escapeHtml(carpet.material || "Noma'lum");
+      const safeCarpetName = escapeHtml(carpet.name);
+      const safeCatName = escapeHtml(carpet.categoryName || "Noma'lum");
+      const safeCode = escapeHtml(carpet.designCode || carpet.uniqueCode);
+      const safeMaterial = escapeHtml(carpet.material || "Noma'lum");
 
-        let textMsg =
-          `✨ <b>${safeCarpetName}</b> ✨\n\n` +
-          `📂 <b>Kategoriya:</b> ${safeCatName}\n` +
-          `🔢 <b>Gul kodi:</b> ${safeCode}\n` +
-          `💰 <b>Narxi:</b> ${priceText}\n` +
-          `🧵 <b>Material:</b> ${safeMaterial}\n` +
-          `📍 <b>O'lchamlar:</b> ${escapeHtml(sizesList)}\n` +
-          `📦 <b>Status:</b> ${stockCount > 0 ? '✅ Sotuvda bor' : '❌ Tugagan'}\n`;
+      let textMsg =
+        `✨ <b>${safeCarpetName}</b> ✨\n\n` +
+        `📂 <b>Kategoriya:</b> ${safeCatName}\n` +
+        `🔢 <b>Gul kodi:</b> ${safeCode}\n` +
+        `💰 <b>Narxi:</b> ${priceText}\n` +
+        `🧵 <b>Material:</b> ${safeMaterial}\n` +
+        `📍 <b>O'lchamlar:</b> ${escapeHtml(sizesList)}\n` +
+        `📦 <b>Status:</b> ${stockCount > 0 ? '✅ Sotuvda bor' : '❌ Tugagan'}\n`;
 
-        if (carpet.description) {
-          textMsg += `📝 <b>Tavsif:</b> ${escapeHtml(carpet.description)}\n`;
-        }
+      if (carpet.description) {
+        textMsg += `📝 <b>Tavsif:</b> ${escapeHtml(carpet.description)}\n`;
+      }
 
-        const user = await this.prisma.user.findFirst({
-          where: { telegramChatId: chatId },
+      const user = await this.prisma.user.findFirst({
+        where: { telegramChatId: chatId },
+      });
+      let isLiked = false;
+      if (user) {
+        const like = await this.prisma.carpetLike.findUnique({
+          where: {
+            userId_carpetId: { userId: user.id, carpetId: carpet.id },
+          },
         });
-        let isLiked = false;
-        if (user) {
-          const like = await this.prisma.carpetLike.findUnique({
-            where: {
-              userId_carpetId: { userId: user.id, carpetId: carpet.id },
-            },
-          });
-          isLiked = !!like;
+        isLiked = !!like;
+      }
+
+      const inlineKeyboard = this.buildProductCardKeyboard(
+        carpet.id,
+        isLiked,
+        carpet.name,
+        {
+          page: state.page,
+          totalPages,
+          hasBackToCodes: Boolean(this.activeCodeListCache.get(chatId)),
+        },
+      );
+
+      const photoInput = this.resolveBestCarpetPhoto(carpet.images);
+      const existingMsgId = this.activeResultMsgIds.get(chatId);
+
+      let sentMsg: any = null;
+      if (existingMsgId && (ctx as any).callbackQuery) {
+        sentMsg = await this.telegramService.editPhotoMessageSafe(
+          chatId,
+          existingMsgId,
+          photoInput,
+          textMsg,
+          inlineKeyboard,
+        );
+      } else {
+        if (existingMsgId) {
+          await this.telegramService.deleteMessageSafe(chatId, existingMsgId);
         }
-
-        const inlineKeyboard = {
-          inline_keyboard: [
-            [
-              {
-                text: '🛒 Sotib olish',
-                url: `https://yecmarket.uz/carpets/${carpet.id}`,
-              },
-              {
-                text: isLiked ? '❤️ Saqlangan' : '🖤 Saqlash',
-                callback_data: `like_toggle_${carpet.id}`,
-              },
-            ],
-            [
-              {
-                text: '📤 Ulashish',
-                url: `https://t.me/share/url?url=https://yecmarket.uz/carpets/${carpet.id}&text=${encodeURIComponent('YEC Marketda ajoyib gilam topdim: ' + carpet.name)}`,
-              },
-              {
-                text: "🔍 O'xshashlar",
-                callback_data: `similar_search_${carpet.id}`,
-              },
-            ],
-            [{ text: '📞 Operator', url: 'https://t.me/Saloxiddin_977' }],
-          ],
-        };
-
-        const image = carpet.images?.[0]?.trim() || '';
-        const photoInput = this.resolveCarpetPhoto(image);
         if (photoInput) {
-          await this.telegramService.sendPhoto(
+          sentMsg = await this.telegramService.sendPhoto(
             chatId,
             photoInput,
             textMsg,
             inlineKeyboard,
           );
         } else {
-          await this.telegramService.sendMessageSafe(
+          sentMsg = await this.telegramService.sendMessageSafe(
             chatId,
             textMsg,
             inlineKeyboard,
           );
         }
-      } catch (itemErr: any) {
-        this.logger.error(
-          `Error displaying carpet ${carpet?.id}: ${itemErr?.message || itemErr}`,
-        );
       }
-    }
 
-    const totalPages = Math.ceil(totalCount / 5);
-    let controlText = `🔍 <b>Natijalar:</b> ${totalCount} ta gilam topildi.\nSahifa: <b>${state.page}/${totalPages}</b>`;
-
-    const activeFilters: string[] = [];
-    if (state.categoryId) activeFilters.push('Kategoriya');
-    if (state.size) activeFilters.push(`O'lcham (${state.size})`);
-    if (state.shape) activeFilters.push(`Shakl (${state.shape})`);
-    if (state.material) activeFilters.push(`Material (${state.material})`);
-    if (state.minPrice || state.maxPrice) activeFilters.push('Narx');
-    if (state.onlyPromo) activeFilters.push('Aksiya');
-    if (state.onlyNew) activeFilters.push('Yangi');
-    if (activeFilters.length > 0) {
-      controlText += `\n⚠️ Faol filtrlar: <i>${activeFilters.join(', ')}</i>`;
+      if (sentMsg?.message_id) {
+        this.activeResultMsgIds.set(chatId, sentMsg.message_id);
+      }
+    } catch (itemErr: any) {
+      this.logger.error(
+        `Error displaying carpet ${carpet?.id}: ${itemErr?.message || itemErr}`,
+      );
     }
+  }
 
-    const inline_keyboard: any[] = [];
-    const pagerRow: any[] = [];
-    if (state.page > 1) {
-      pagerRow.push({ text: '◀ Oldingi', callback_data: 'search_page_prev' });
-    }
-    if (state.page < totalPages) {
-      pagerRow.push({ text: 'Keyingi ▶', callback_data: 'search_page_next' });
-    }
-    if (pagerRow.length > 0) {
-      inline_keyboard.push(pagerRow);
-    }
-
-    inline_keyboard.push([
-      { text: '🎨 Rang', callback_data: 'filter_menu_color' },
-      { text: "📏 O'lcham", callback_data: 'filter_menu_size' },
-      { text: '🔄 Shakl', callback_data: 'filter_menu_shape' },
-    ]);
-    inline_keyboard.push([
-      { text: '🧵 Material', callback_data: 'filter_menu_material' },
-      { text: '💰 Narx', callback_data: 'filter_menu_price' },
-      { text: '🏷️ Status', callback_data: 'filter_menu_status' },
-    ]);
-    inline_keyboard.push([
-      { text: '❌ Filtrlarni tozalash', callback_data: 'filter_clear' },
-    ]);
-
-    await ctx.reply(controlText, {
-      parse_mode: 'HTML',
-      reply_markup: { inline_keyboard },
+  private async getVerifiedLinkedUser(chatId: string) {
+    const user = await this.prisma.user.findFirst({
+      where: { telegramChatId: chatId },
     });
+    if (!user || !user.phone || !user.phone.trim()) {
+      return null;
+    }
+    return user;
+  }
+
+  private async promptAccountLink(ctx: Context) {
+    const chatId = ctx.chat!.id.toString();
+    const frontUrl = this.getFrontendBaseUrl();
+    this.pendingCustomerContactRequests.add(chatId);
+    await ctx.reply(
+      `🔐 Ushbu amalni bajarish uchun Telegram hisobingizni saytdagi profilingizga ulashingiz kerak.\n\n1️⃣ Agar saytda ro'yxatdan o'tmagan bo'lsangiz, avval ${frontUrl}/login sahifasidan kiring.\n2️⃣ So'ngra pastdagi <b>"📱 Telefon raqamni ulash"</b> tugmasini bosing.`,
+      {
+        parse_mode: 'HTML',
+        reply_markup: {
+          keyboard: [
+            [{ text: '📱 Telefon raqamni ulash', request_contact: true }],
+            [{ text: this.MENU_BACK }],
+          ],
+          resize_keyboard: true,
+          one_time_keyboard: true,
+        },
+      },
+    );
+  }
+
+  private async handleCartAdd(ctx: Context, carpetId: string) {
+    const chatId = ctx.chat!.id.toString();
+    const user = await this.getVerifiedLinkedUser(chatId);
+
+    if (!user) {
+      await (ctx as any).answerCbQuery?.(
+        'Avval telefon raqamingizni ulang.',
+        { show_alert: true },
+      ).catch(() => {});
+      await this.promptAccountLink(ctx);
+      return;
+    }
+
+    try {
+      const added = await this.cartService.addItemForUser(user.id, {
+        carpetId,
+        quantity: 1,
+      });
+      const frontUrl = this.getFrontendBaseUrl();
+      await (ctx as any).answerCbQuery?.(
+        `✅ "${added.name}" savatingizga qo'shildi!`,
+      ).catch(() => {});
+      await ctx.reply(
+        `🛒 <b>${escapeHtml(added.name)}</b> savatingizga muvaffaqiyatli qo'shildi!\n\n📦 Miqdori: <b>${added.quantity} ta</b>`,
+        {
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [
+              [{ text: '🛒 Savatni ochish', url: `${frontUrl}/cart` }],
+            ],
+          },
+        },
+      );
+    } catch (err: any) {
+      this.logger.error(`handleCartAdd failed: ${err?.message || err}`);
+      await (ctx as any).answerCbQuery?.(
+        "❌ Savatga qo'shishda xatolik yuz berdi.",
+        { show_alert: true },
+      ).catch(() => {});
+    }
   }
 
   private async handleLikeToggle(ctx: Context, carpetId: string) {
     const chatId = ctx.chat!.id.toString();
-    const user = await this.prisma.user.findFirst({
-      where: { telegramChatId: chatId },
-    });
+    const user = await this.getVerifiedLinkedUser(chatId);
 
     if (!user) {
-      await ctx.reply(
-        "Siz hali ro'yxatdan o'tmagansiz. Iltimos, /start bosing.",
-      );
+      await (ctx as any).answerCbQuery?.(
+        'Avval telefon raqamingizni ulang.',
+        { show_alert: true },
+      ).catch(() => {});
+      await this.promptAccountLink(ctx);
       return;
     }
 
@@ -4906,43 +5276,41 @@ export class TelegramUpdate {
       where: { userId_carpetId: { userId: user.id, carpetId } },
     });
 
+    let nowLiked = false;
     if (like) {
       await this.prisma.carpetLike.delete({
         where: { id: like.id },
       });
-      await ctx.reply("❌ Gilam sevimlilar ro'yxatidan o'chirildi.");
+      nowLiked = false;
+      await (ctx as any).answerCbQuery?.(
+        "❌ Sevimlilardan o'chirildi.",
+      ).catch(() => {});
     } else {
       await this.prisma.carpetLike.create({
         data: { userId: user.id, carpetId },
       });
-      await ctx.reply("❤️ Gilam sevimlilar ro'yxatiga qo'shildi!");
-    }
-  }
-
-  private async handleSimilarSearch(ctx: Context, carpetId: string) {
-    const carpet = await this.prisma.carpet.findUnique({
-      where: { id: carpetId },
-      include: { category: true },
-    });
-
-    if (!carpet) {
-      await ctx.reply('Gilam topilmadi.');
-      return;
+      nowLiked = true;
+      await (ctx as any).answerCbQuery?.(
+        "❤️ Sevimlilar ro'yxatiga saqlandi!",
+      ).catch(() => {});
     }
 
-    const categoryName = carpet.category?.name || '';
-    const chatId = ctx.chat!.id.toString();
-
-    const state = {
-      query: categoryName,
-      page: 1,
-    };
-    this.userSearchState.set(chatId, state);
-    await ctx.reply(
-      `🔍 <b>${carpet.name}</b> uchun o'xshash gilamlar qidirilmoqda...`,
-      { parse_mode: 'HTML' },
-    );
-    await this.renderSearchResults(ctx, state);
+    // Update existing inline keyboard in-place so chat remains clean
+    const currentMarkup = (ctx as any).callbackQuery?.message?.reply_markup;
+    if (currentMarkup?.inline_keyboard) {
+      const updatedRows = currentMarkup.inline_keyboard.map((row: any[]) =>
+        row.map((btn: any) =>
+          btn.callback_data === `like_toggle_${carpetId}`
+            ? { ...btn, text: nowLiked ? '❤️ Saqlangan' : '🖤 Saqlash' }
+            : btn,
+        ),
+      );
+      try {
+        await ctx.editMessageReplyMarkup({ inline_keyboard: updatedRows });
+      } catch {
+        // ignore if message not modified
+      }
+    }
   }
 
   private async handleFilterMenu(ctx: Context, type: string) {

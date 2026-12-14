@@ -1320,11 +1320,28 @@ export class TelegramSellerService {
       return { source: frontLocal };
     }
 
-    const publicUrl = process.env.PUBLIC_URL || 'https://yecmarket.uz';
+    const r2PublicUrl = (
+      process.env.R2_PUBLIC_URL?.trim() ||
+      'https://pub-2f1daf6d3e1b4227ae03656d14e2cccb.r2.dev'
+    ).replace(/\/+$/, '');
+    if (
+      normalized.startsWith('images/collections/') ||
+      normalized.startsWith('uploads/')
+    ) {
+      return `${r2PublicUrl}/${normalized}`;
+    }
+
+    const publicUrl =
+      process.env.FRONTEND_PUBLIC_URL?.trim() ||
+      process.env.PUBLIC_URL?.trim() ||
+      'https://yec-new-front.saloxiddinsirojov99.workers.dev';
     return `${publicUrl.replace(/\/+$/, '')}/${normalized}`;
   }
 
   private getFallbackPhoto(): string {
-    return 'https://yecmarket.uz/placeholder-carpet.jpg';
+    const publicUrl =
+      process.env.FRONTEND_PUBLIC_URL?.trim() ||
+      'https://yec-new-front.saloxiddinsirojov99.workers.dev';
+    return `${publicUrl.replace(/\/+$/, '')}/images/placeholder-carpet.svg`;
   }
 }
