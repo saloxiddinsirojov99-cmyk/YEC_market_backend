@@ -280,6 +280,9 @@ export function parseDimensionQuery(raw: string): ParsedDimension | null {
 
   const pairByX = text.match(/^(\d+(?:[.,]\d+)?)\s*x\s*(\d+(?:[.,]\d+)?)$/);
   const pairBySpace = text.match(/^(\d+(?:[.,]\d+)?)\s+(\d+(?:[.,]\d+)?)$/);
+  // "3,4.8" / "3,4,8" - a comma separates the two sides when the second one
+  // itself contains a decimal separator.
+  const pairByCommaX = text.match(/^(\d+)[.,](\d+[.,]\d+)$/);
   const pairByComma = text.match(/^(\d+)[.,](\d+)$/);
   const single = text.match(/^(\d+(?:[.,]\d+)?)$/);
 
@@ -289,6 +292,9 @@ export function parseDimensionQuery(raw: string): ParsedDimension | null {
   } else if (pairBySpace) {
     first = pairBySpace[1];
     second = pairBySpace[2];
+  } else if (pairByCommaX) {
+    first = pairByCommaX[1];
+    second = pairByCommaX[2];
   } else if (pairByComma) {
     // "2,3" is the 2×3 search, while "2,33" / "2.33" is the 2.33 m width.
     if (pairByComma[1].length === 1 && pairByComma[2].length === 1) {
@@ -315,9 +321,10 @@ export function parseDimensionQuery(raw: string): ParsedDimension | null {
     b = parsedB;
   }
 
-  // Normalise orientation: width is the shorter side.
-  const widthCm = b ? Math.min(a, b) : a;
-  const lengthCm = b ? Math.max(a, b) : 0;
+  // Width is always the first number, length the second:
+  // 3x4.8 = 3 m width × 4.8 m length. Never swap them.
+  const widthCm = a;
+  const lengthCm = b;
 
   return {
     widthCm,
@@ -643,7 +650,7 @@ export class UniversalSearchService {
           SELECT 1 FROM roll_inventories r
           WHERE r."carpetId" = c.id
             AND r."widthCm" = ${widthCm}
-            AND (r."currentLengthCm" - r."reservedLengthCm") > ${requiredLengthCm}
+            AND (r."currentLengthCm" - r."reservedLengthCm") >= ${requiredLengthCm}
         )
         ${this.buildFilterFragment(filters)}
         ${this.orderFragment()}
@@ -682,75 +689,126 @@ export class UniversalSearchService {
     const readyTotal = Number(readyAvailability[0]?.total ?? 0);
     if (readyTotal > 0) return null;
 
-    const [rollRows, readyAlternatives] = await Promise.all([
-      this.prisma.$queryRaw<{ width: number; carpets: bigint; max_remaining: number }[]>`
-        SELECT r."widthCm" AS width,
-               COUNT(DISTINCT c.id) AS carpets,
-               MAX(r."currentLengthCm" - r."reservedLengthCm") AS max_remaining
-        FROM roll_inventories r
-        JOIN carpets c ON c.id = r."carpetId"
-        LEFT JOIN categories cat ON cat.id = c."categoryId"
-        WHERE c."isArchived" = false
-          AND c.type::text IN ('ROLL', 'RETURN_ROLL')
-          AND (
-            (r."widthCm" >= ${w} AND (r."currentLengthCm" - r."reservedLengthCm") > ${l})
-            OR
-            (r."widthCm" >= ${l} AND (r."currentLengthCm" - r."reservedLengthCm") > ${w})
-          )
-          ${this.buildFilterFragment(filters)}
-        GROUP BY 1
-        ORDER BY 1 ASC
-        LIMIT 3
-      `,
-      this.prisma.$queryRaw<{ widthMm: number; lengthMm: number; carpets: bigint }[]>`
-        SELECT i."widthMm", i."lengthMm", COUNT(DISTINCT c.id) AS carpets
-        FROM carpets c
-        LEFT JOIN categories cat ON cat.id = c."categoryId"
-        JOIN inventory_items i ON i."carpetId" = c.id
-        WHERE c."isArchived" = false
-          AND c.type::text IN ('READY', 'RETURN_READY')
-          AND i."inventoryStatus"::text = 'ACTIVE'
-          AND i."lengthMm" BETWEEN ${lMm - 800} AND ${lMm + 800}
-          ${this.buildFilterFragment(filters)}
-        GROUP BY 1, 2
-        HAVING COUNT(DISTINCT c.id) > 0
-        ORDER BY ABS(i."lengthMm" - ${lMm}) ASC, ABS(i."widthMm" - ${wMm}) ASC, 1 ASC
-        LIMIT 2
-      `,
-    ]);
+    const filterFragment = this.buildFilterFragment(filters);
+
+    // 1) Roll of the exact requested width with enough remaining length:
+    //    only the length is cut, the sides are never trimmed.
+    const exactRollRows = await this.prisma.$queryRaw<{ width: number; max_remaining: number }[]>`
+      SELECT r."widthCm" AS width,
+             MAX(r."currentLengthCm" - r."reservedLengthCm") AS max_remaining
+      FROM roll_inventories r
+      JOIN carpets c ON c.id = r."carpetId"
+      LEFT JOIN categories cat ON cat.id = c."categoryId"
+      WHERE c."isArchived" = false
+        AND c.type::text IN ('ROLL', 'RETURN_ROLL')
+        AND r."widthCm" = ${w}
+        ${filterFragment}
+      GROUP BY 1
+      HAVING MAX(r."currentLengthCm" - r."reservedLengthCm") >= ${l}
+      LIMIT 1
+    `;
+
+    // 2) A wider roll is only an extra option when the exact width is not
+    //    available; the narrowest roll that can cover the size comes first.
+    const widerRollRows =
+      exactRollRows.length > 0
+        ? []
+        : await this.prisma.$queryRaw<{ width: number; max_remaining: number }[]>`
+            SELECT r."widthCm" AS width,
+                   MAX(r."currentLengthCm" - r."reservedLengthCm") AS max_remaining
+            FROM roll_inventories r
+            JOIN carpets c ON c.id = r."carpetId"
+            LEFT JOIN categories cat ON cat.id = c."categoryId"
+            WHERE c."isArchived" = false
+              AND c.type::text IN ('ROLL', 'RETURN_ROLL')
+              AND r."widthCm" > ${w}
+              ${filterFragment}
+            GROUP BY 1
+            HAVING MAX(r."currentLengthCm" - r."reservedLengthCm") >= ${l}
+            ORDER BY 1 ASC
+            LIMIT 1
+          `;
+
+    // 3) Ready carpets of the same width (stored in either orientation).
+    const readyRows = await this.prisma.$queryRaw<{ widthMm: number; lengthMm: number }[]>`
+      SELECT i."widthMm", i."lengthMm"
+      FROM carpets c
+      LEFT JOIN categories cat ON cat.id = c."categoryId"
+      JOIN inventory_items i ON i."carpetId" = c.id
+      WHERE c."isArchived" = false
+        AND c.type::text IN ('READY', 'RETURN_READY')
+        AND i."inventoryStatus"::text = 'ACTIVE'
+        AND (
+          (i."widthMm" BETWEEN ${wMm - tolerance} AND ${wMm + tolerance})
+          OR
+          (i."widthMm" BETWEEN ${lMm - tolerance} AND ${lMm + tolerance})
+        )
+        ${filterFragment}
+      GROUP BY 1, 2
+    `;
+
+    const readySizes = new Map<string, { widthCm: number; lengthCm: number }>();
+    for (const row of readyRows) {
+      const widthMm = Number(row.widthMm);
+      const lengthMm = Number(row.lengthMm);
+      if (!widthMm || !lengthMm) continue;
+      const widthMatches = Math.abs(widthMm - wMm) <= tolerance;
+      const matchedWidth = widthMatches ? widthMm : lengthMm;
+      const matchedLength = widthMatches ? lengthMm : widthMm;
+      const widthCm = Math.round(matchedWidth / MM_PER_CM);
+      const lengthCm = Math.round(matchedLength / MM_PER_CM);
+      if (!widthCm || !lengthCm) continue;
+      readySizes.set(`${widthCm}x${lengthCm}`, { widthCm, lengthCm });
+    }
+
+    // Nearest larger, then nearest smaller - never an unrelated width.
+    const sortedSizes = [...readySizes.values()].sort(
+      (a, b) => a.lengthCm - b.lengthCm,
+    );
+    const nearestLarger = sortedSizes.find((size) => size.lengthCm > l);
+    const nearestSmaller = [...sortedSizes]
+      .reverse()
+      .find((size) => size.lengthCm < l);
+    const readyAlternatives = [nearestLarger, nearestSmaller].filter(
+      Boolean,
+    ) as { widthCm: number; lengthCm: number }[];
 
     const options: SizeSuggestionOption[] = [];
-    for (const roll of rollRows) {
+
+    for (const roll of exactRollRows) {
       const rollWidthCm = Number(roll.width);
-      if (!rollWidthCm || Number(roll.carpets) === 0) continue;
-      const rollWidthMeters = rollWidthCm / 100;
+      if (!rollWidthCm) continue;
       options.push({
         kind: 'ROLL_CUT',
         label: `${formatMeters(rollWidthCm)} metrlik metrajli gilam`,
-        widthMeters: rollWidthMeters,
-        message:
-          rollWidthCm === w
-            ? `${formatMeters(rollWidthCm)} metrlik metrajli gilamimizdan ${dimension.displayMeters} o'lchamni kerakli uzunlikda kesib beramiz.`
-            : `${formatMeters(rollWidthCm)} metrlik metrajli gilamdan ikki yonini kesib, siz xohlagan ${dimension.displayMeters} o'lchamni tayyorlab beramiz.`,
+        widthMeters: rollWidthCm / 100,
+        message: `${formatMeters(rollWidthCm)} metrlik metrajli gilamimizdan ${dimension.displayMeters} o'lchamni kerakli uzunlikda kesib beramiz.`,
+      });
+    }
+
+    for (const roll of widerRollRows) {
+      const rollWidthCm = Number(roll.width);
+      if (!rollWidthCm) continue;
+      options.push({
+        kind: 'ROLL_CUT',
+        label: `${formatMeters(rollWidthCm)} metrlik metrajli gilam`,
+        widthMeters: rollWidthCm / 100,
+        message: `${formatMeters(rollWidthCm)} metrlik metrajli gilamdan ikki yonini kesib, siz xohlagan ${dimension.displayMeters} o'lchamni tayyorlab beramiz.`,
       });
     }
 
     for (const alt of readyAlternatives) {
-      const altWidth = Math.round(Number(alt.widthMm) / MM_PER_CM);
-      const altLength = Math.round(Number(alt.lengthMm) / MM_PER_CM);
-      if (!altWidth || !altLength) continue;
-      if (altWidth < w - 10 && altLength < l - 10) continue;
       options.push({
         kind: 'READY_ALTERNATIVE',
-        label: `${formatMeters(altWidth)} × ${formatMeters(altLength)} metr tayyor gilam`,
-        message: `${formatMeters(altWidth)} × ${formatMeters(altLength)} metr o'lchamdagi tayyor gilamlarimizni ko'rishingiz mumkin.`,
-        href: `/carpets?size=${altWidth}x${altLength}`,
+        label: `${formatMeters(alt.widthCm)} × ${formatMeters(alt.lengthCm)} metr tayyor gilam`,
+        message: `${formatMeters(alt.widthCm)} × ${formatMeters(alt.lengthCm)} metr o'lchamdagi tayyor gilamlarimizni ko'rishingiz mumkin.`,
+        href: `/carpets?size=${alt.widthCm}x${alt.lengthCm}`,
       });
     }
 
     if (options.length === 0) {
       return {
-        title: `${formatMeters(w)} metr kenglikdagi gilam topilmadi`,
+        title: `${dimension.displayMeters} o'lchamida gilam topilmadi`,
         message: `${dimension.displayMeters} o'lchamida hozircha mahsulotimiz yo'q. Boshqa o'lcham yoki kolleksiyani tanlab ko'ring.`,
         displayMeters: dimension.displayMeters,
         options: [],
@@ -758,7 +816,7 @@ export class UniversalSearchService {
     }
 
     return {
-      title: `${formatMeters(w)} metr kenglikdagi tayyor gilamimiz mavjud emas`,
+      title: `${dimension.displayMeters} o'lchamdagi tayyor gilamimiz hozir mavjud emas`,
       message: `Ammo siz uchun quyidagi variantlarimiz bor:`,
       displayMeters: dimension.displayMeters,
       options,

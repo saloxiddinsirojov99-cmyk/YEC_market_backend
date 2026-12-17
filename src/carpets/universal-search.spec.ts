@@ -98,7 +98,13 @@ describe('Universal search — dimension parser', () => {
     ['2 metrlik 3 metrlik', [200, 300]],
     ['2.5x3.5', [250, 350]],
     ['2,5x3,5', [250, 350]],
-    ['3x2', [200, 300]],
+    // Width is always the first number - it is never swapped with length.
+    ['3x2', [300, 200]],
+    ['4x3', [400, 300]],
+    ['3x4.8', [300, 480]],
+    ['3 4.8', [300, 480]],
+    ['3,4.8', [300, 480]],
+    ['3x4,8', [300, 480]],
   ])('parses "%s" as %j', (query, expected) => {
     expect(dims(query)).toEqual(expected);
   });
