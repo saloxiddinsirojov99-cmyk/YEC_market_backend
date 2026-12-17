@@ -4,6 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CacheService } from '../common/cache.service';
 import { CarpetsRepository } from './carpets.repository';
 import { CatalogDesignService } from './catalog-design.service';
+import { UniversalSearchService } from './universal-search.service';
 
 describe('Carpets Filter Regression Tests', () => {
   let carpetsService: CarpetsService;
@@ -23,6 +24,7 @@ describe('Carpets Filter Regression Tests', () => {
 
   const mockRepo = {};
   const mockCatalog = {};
+  const mockUniversalSearch = { search: jest.fn() };
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
@@ -32,6 +34,7 @@ describe('Carpets Filter Regression Tests', () => {
         { provide: CacheService, useValue: mockCache },
         { provide: CarpetsRepository, useValue: mockRepo },
         { provide: CatalogDesignService, useValue: mockCatalog },
+        { provide: UniversalSearchService, useValue: mockUniversalSearch },
       ],
     }).compile();
 

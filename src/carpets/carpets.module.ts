@@ -6,6 +6,7 @@ import { CacheService } from '../common/cache.service';
 import { CatalogDesignService } from './catalog-design.service';
 import { CatalogDesignsController } from './catalog-designs.controller';
 import { SearchService } from './search.service';
+import { UniversalSearchService } from './universal-search.service';
 import { DimensionParserService } from './dimension-parser.service';
 import { CarpetDistanceRankingService } from './carpet-distance-ranking.service';
 import { PricingService } from './pricing.service';
@@ -18,6 +19,7 @@ import { PricingService } from './pricing.service';
     CacheService,
     CatalogDesignService,
     SearchService,
+    UniversalSearchService,
     DimensionParserService,
     CarpetDistanceRankingService,
     PricingService,
@@ -28,6 +30,7 @@ import { PricingService } from './pricing.service';
     CacheService,
     CatalogDesignService,
     SearchService,
+    UniversalSearchService,
     DimensionParserService,
     CarpetDistanceRankingService,
     PricingService,

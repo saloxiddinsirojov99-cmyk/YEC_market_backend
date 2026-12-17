@@ -11,6 +11,7 @@ import { normalizeSearchValue } from '../common/utils/search.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { CarpetsRepository } from './carpets.repository';
 import { CatalogDesignService } from './catalog-design.service';
+import { UniversalSearchService } from './universal-search.service';
 import { CreateCarpetDto } from './dto/create-carpet.dto';
 import { CarpetQueryDto } from './dto/carpet-query.dto';
 import { UpdateCarpetDto } from './dto/update-carpet.dto';
@@ -151,6 +152,7 @@ export class CarpetsService implements OnModuleInit {
     private readonly cacheService: CacheService,
     private readonly carpetsRepository: CarpetsRepository,
     private readonly catalogDesignService: CatalogDesignService,
+    private readonly universalSearch: UniversalSearchService,
   ) {}
 
   normalizeDesignCode(code?: string | null): string {
@@ -664,6 +666,50 @@ export class CarpetsService implements OnModuleInit {
     const limit = query.limit ?? 10;
     const skip = (page - 1) * limit;
     const kind = query.kind?.toLowerCase();
+
+    // Universal search handles every free-text / size query (material
+    // synonyms, Cyrillic spellings, typos and dimension lookups with the
+    // ready → 2 m roll → 3 m roll priority). Tagged internal queries
+    // ("[HERO]"), collection pages and the admin "show everything" mode keep
+    // the legacy query path.
+    const rawSearch = (query.search ?? '').trim();
+    const useUniversalSearch =
+      rawSearch.length > 0 &&
+      !rawSearch.includes('[') &&
+      !query.collection &&
+      !query.showAll &&
+      !query.raw;
+
+    if (useUniversalSearch) {
+      const result = await this.universalSearch.search({
+        search: rawSearch,
+        page,
+        limit,
+        kind: query.kind,
+        categoryId: query.categoryId,
+        material: query.material,
+        minPrice: query.minPrice,
+        maxPrice: query.maxPrice,
+        size: query.size,
+        sortBy: query.sortBy,
+      });
+
+      let likedIds = new Set<string>();
+      if (userId && result.items.length > 0) {
+        const likes = await this.prisma.carpetLike.findMany({
+          where: { userId, carpetId: { in: result.items.map((item: any) => item.id) } },
+        });
+        likedIds = new Set(likes.map((like) => like.carpetId));
+      }
+
+      return {
+        ...result,
+        items: result.items.map((item: any) => ({
+          ...this.transformCarpetResponse(item),
+          isLiked: likedIds.has(item.id),
+        })),
+      };
+    }
 
     if (
       query.minPrice !== undefined &&
