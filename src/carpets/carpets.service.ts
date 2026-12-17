@@ -661,11 +661,75 @@ export class CarpetsService implements OnModuleInit {
     });
   }
 
-  async findAll(query: CarpetQueryDto, userId?: string) {
+  /**
+   * Single source of truth for the roll/ready distinction. `type` is the
+   * legacy field and `productType` the newer one; both are kept in sync in the
+   * database, but the code must agree on one definition so a metraj carpet is
+   * never rendered as ready (or the other way around).
+   */
+  isRollCarpet(carpet: {
+    type?: string | null;
+    productType?: string | null;
+  }): boolean {
+    return (
+      carpet.type === 'ROLL' ||
+      carpet.type === 'RETURN_ROLL' ||
+      carpet.productType === 'METRAJ'
+    );
+  }
+
+  private isAdminRole(role?: string | null): boolean {
+    return role === 'ADMIN' || role === 'SUPERADMIN';
+  }
+
+  /**
+   * Public visibility rule shared by findOne / favourites:
+   *  - archived carpets are hidden;
+   *  - ready carpets need at least one ACTIVE inventory item (a carpet whose
+   *    items are all SOLD/ARCHIVED/RESERVED is sold out), unless it has no
+   *    inventory rows at all;
+   *  - roll carpets need at least one roll with remaining length, unless they
+   *    have no roll rows at all. A roll with remaining stock is never hidden.
+   */
+  private isPubliclyAvailable(carpet: {
+    isArchived?: boolean | null;
+    type?: string | null;
+    inventoryItems?: { id: string }[] | null;
+    rollInventories?: {
+      currentLengthCm: unknown;
+      reservedLengthCm: unknown;
+    }[] | null;
+    _count?: { inventoryItems?: number } | null;
+  }): boolean {
+    if (carpet.isArchived) return false;
+
+    const isRoll =
+      carpet.type === 'ROLL' ||
+      carpet.type === 'RETURN_ROLL' ||
+      (carpet.rollInventories?.length ?? 0) > 0;
+
+    if (isRoll) {
+      const rolls = carpet.rollInventories ?? [];
+      if (rolls.length === 0) return true;
+      return rolls.some(
+        (roll) =>
+          Number(roll.currentLengthCm) - Number(roll.reservedLengthCm) > 0,
+      );
+    }
+
+    const totalItems = carpet._count?.inventoryItems;
+    if (totalItems === 0) return true;
+    return (carpet.inventoryItems?.length ?? 0) > 0;
+  }
+
+  async findAll(query: CarpetQueryDto, userId?: string, role?: string) {
     const page = query.page ?? 1;
     const limit = query.limit ?? 10;
     const skip = (page - 1) * limit;
     const kind = query.kind?.toLowerCase();
+    // Only administrators may ask for sold-out items; a customer sending
+    // `showAll=true` still gets the public catalogue.
+    const showAll = !!query.showAll && this.isAdminRole(role);
 
     // Universal search handles every free-text / size query (material
     // synonyms, Cyrillic spellings, typos and dimension lookups with the
@@ -677,7 +741,7 @@ export class CarpetsService implements OnModuleInit {
       rawSearch.length > 0 &&
       !rawSearch.includes('[') &&
       !query.collection &&
-      !query.showAll &&
+      !showAll &&
       !query.raw;
 
     if (useUniversalSearch) {
@@ -856,7 +920,7 @@ export class CarpetsService implements OnModuleInit {
       });
     }
 
-    if (!query.showAll) {
+    if (!showAll) {
       andConditions.push({
         isArchived: false,
         OR: [
@@ -1218,7 +1282,7 @@ export class CarpetsService implements OnModuleInit {
     };
   }
 
-  async findOne(id: string, userId?: string) {
+  async findOne(id: string, userId?: string, role?: string) {
     const carpet = await this.prisma.carpet.findUnique({
       where: { id },
       include: {
@@ -1227,6 +1291,7 @@ export class CarpetsService implements OnModuleInit {
         inventoryItems: {
           where: { inventoryStatus: CarpetInventoryStatus.ACTIVE },
         },
+        _count: { select: { inventoryItems: true } },
       },
     });
 
@@ -1235,6 +1300,12 @@ export class CarpetsService implements OnModuleInit {
       ((carpet.description ?? '').includes(METRAJ_TAG) &&
         carpet.type !== 'ROLL')
     ) {
+      throw new NotFoundException('Gilam topilmadi.');
+    }
+
+    // Sold-out products must not be reachable by URL / API for customers.
+    // Administrators still see them in order to manage the stock.
+    if (!this.isAdminRole(role) && !this.isPubliclyAvailable(carpet)) {
       throw new NotFoundException('Gilam topilmadi.');
     }
 
@@ -1259,6 +1330,15 @@ export class CarpetsService implements OnModuleInit {
           rollInventories: true,
         },
       });
+      if (!this.isAdminRole(role)) {
+        // Same-design variants stay listed as long as they still have stock.
+        variants = variants.filter((variant) =>
+          (variant.rollInventories ?? []).some(
+            (roll: any) =>
+              Number(roll.currentLengthCm) - Number(roll.reservedLengthCm) > 0,
+          ),
+        );
+      }
     }
 
     const transformed = this.transformCarpetResponse(carpet);
@@ -1303,7 +1383,24 @@ export class CarpetsService implements OnModuleInit {
 
   async findLikedCarpets(userId: string) {
     const likes = await this.prisma.carpetLike.findMany({
-      where: { userId },
+      where: {
+        userId,
+        carpet: {
+          is: {
+            isArchived: false,
+            OR: [
+              { type: { in: ['ROLL', 'RETURN_ROLL'] } },
+              {
+                type: { in: ['READY', 'RETURN_READY'] },
+                OR: [
+                  { inventoryItems: { some: { inventoryStatus: 'ACTIVE' } } },
+                  { inventoryItems: { none: {} } },
+                ],
+              },
+            ],
+          },
+        },
+      },
       include: {
         carpet: {
           include: {

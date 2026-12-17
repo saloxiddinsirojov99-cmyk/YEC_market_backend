@@ -45,7 +45,7 @@ export class CarpetsController {
   @UseGuards(OptionalJwtAuthGuard)
   @Get()
   findAll(@Query() query: CarpetQueryDto, @Req() req: any) {
-    return this.carpetsService.findAll(query, req.user?.sub);
+    return this.carpetsService.findAll(query, req.user?.sub, req.user?.role);
   }
 
   @ApiOperation({ summary: 'Foydalanuvchi yoqtirgan gilamlar' })
@@ -207,7 +207,7 @@ export class CarpetsController {
   @UseGuards(OptionalJwtAuthGuard)
   @Get(':id')
   findOne(@Param('id') id: string, @Req() req: any) {
-    return this.carpetsService.findOne(id, req.user?.sub);
+    return this.carpetsService.findOne(id, req.user?.sub, req.user?.role);
   }
 
   @ApiOperation({ summary: 'Gilamga like bosish yoki olib tashlash' })
