@@ -1,0 +1,97 @@
+import { Test, TestingModule } from '@nestjs/testing';
+import { CarpetsService } from './carpets.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { CacheService } from '../common/cache.service';
+import { CarpetsRepository } from './carpets.repository';
+import { CatalogDesignService } from './catalog-design.service';
+import { UniversalSearchService } from './universal-search.service';
+
+describe('m2 price batch update', () => {
+  let service: CarpetsService;
+  let tx: jest.Mock;
+
+  const carpetRow = (id: string, price = 100) => ({
+    id,
+    name: 'Test',
+    type: 'READY',
+    price,
+    inventoryItems: [{ size: '200x300', widthMm: 2000, lengthMm: 3000 }],
+    category: null,
+  });
+
+  const prisma = {
+    carpet: {
+      findMany: jest.fn(),
+      update: jest.fn(() => Promise.resolve()),
+      updateMany: jest.fn(() => Promise.resolve()),
+    },
+    rollInventory: { updateMany: jest.fn(() => Promise.resolve()) },
+    inventoryItem: { updateMany: jest.fn(() => Promise.resolve()) },
+    carpetName: { updateMany: jest.fn(() => Promise.resolve()) },
+    $transaction: jest.fn(),
+  };
+
+  beforeEach(async () => {
+    jest.clearAllMocks();
+    tx = prisma.$transaction as jest.Mock;
+    tx.mockResolvedValue([]);
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        CarpetsService,
+        { provide: PrismaService, useValue: prisma },
+        { provide: CacheService, useValue: { get: jest.fn(), set: jest.fn() } },
+        { provide: CarpetsRepository, useValue: {} },
+        { provide: CatalogDesignService, useValue: {} },
+        { provide: UniversalSearchService, useValue: { search: jest.fn() } },
+      ],
+    }).compile();
+
+    service = module.get<CarpetsService>(CarpetsService);
+  });
+
+  it('splits a large collection into batches of at most 100 statements', async () => {
+    prisma.carpet.findMany.mockResolvedValue(
+      Array.from({ length: 250 }, (_, index) => carpetRow(`c${index}`)),
+    );
+
+    const result = await service.updateM2PriceByNames({
+      names: ['Test'],
+      m2Price: 1000,
+    } as any);
+
+    // 250 carpets x 2 statements = 500 statements -> 5 batches.
+    expect(tx).toHaveBeenCalledTimes(5);
+    for (const call of tx.mock.calls) {
+      expect(call[0].length).toBeLessThanOrEqual(100);
+    }
+    expect(result.updatedCount).toBe(250);
+  });
+
+  it('reports the failing batch and keeps earlier batches committed', async () => {
+    prisma.carpet.findMany.mockResolvedValue(
+      Array.from({ length: 250 }, (_, index) => carpetRow(`c${index}`)),
+    );
+    tx.mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('database timeout'))
+      .mockResolvedValue([]);
+
+    await expect(
+      service.updateM2PriceByNames({ names: ['Test'], m2Price: 1000 } as any),
+    ).rejects.toThrow(/2\/5-batchda/);
+
+    // First batch committed, second one failed, nothing after it ran.
+    expect(tx).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips carpet writes when the price is already correct', async () => {
+    // 200x300 = 6 m², so 1000 so'm/m² means a 6000 so'm piece price.
+    prisma.carpet.findMany.mockResolvedValue([carpetRow('c1', 6000)]);
+
+    await service.updateM2PriceByNames({ names: ['Test'], m2Price: 1000 } as any);
+
+    expect(prisma.carpet.update).not.toHaveBeenCalled();
+    expect(prisma.inventoryItem.updateMany).toHaveBeenCalled();
+    expect(tx).toHaveBeenCalledTimes(1);
+  });
+});

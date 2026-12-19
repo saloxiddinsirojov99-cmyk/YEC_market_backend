@@ -2222,12 +2222,14 @@ export class CarpetsService implements OnModuleInit {
 
     for (const carpet of targetCarpets) {
       if (carpet.type === 'ROLL') {
-        updates.push(
-          this.prisma.carpet.update({
-            where: { id: carpet.id },
-            data: { price: m2Price },
-          }),
-        );
+        if (Number(carpet.price) !== m2Price) {
+          updates.push(
+            this.prisma.carpet.update({
+              where: { id: carpet.id },
+              data: { price: m2Price },
+            }),
+          );
+        }
         updates.push(
           this.prisma.rollInventory.updateMany({
             where: { carpetId: carpet.id },
@@ -2245,12 +2247,14 @@ export class CarpetsService implements OnModuleInit {
         const nextPrice = Math.round(m2Price * area);
         if (!Number.isFinite(nextPrice) || nextPrice <= 0) continue;
 
-        updates.push(
-          this.prisma.carpet.update({
-            where: { id: carpet.id },
-            data: { price: nextPrice },
-          }),
-        );
+        if (Number(carpet.price) !== nextPrice) {
+          updates.push(
+            this.prisma.carpet.update({
+              where: { id: carpet.id },
+              data: { price: nextPrice },
+            }),
+          );
+        }
 
         updates.push(
           this.prisma.inventoryItem.updateMany({
@@ -2261,16 +2265,27 @@ export class CarpetsService implements OnModuleInit {
       }
     }
 
-    if (updates.length > 0) {
-      // One giant transaction (thousands of statements for a big collection)
-      // times out on the pooled database and surfaces as HTTP 500. Chunk it:
-      // every statement sets the same m2 price, so re-running after a partial
-      // failure simply completes the update.
-      const CHUNK_SIZE = 100;
-      for (let index = 0; index < updates.length; index += CHUNK_SIZE) {
+    // One giant transaction (thousands of statements for a big collection)
+    // times out on the pooled database and surfaces as HTTP 500. Run small
+    // batches instead: every statement writes the same m2 price, so the
+    // committed batches stay consistent and a retry is always safe.
+    const CHUNK_SIZE = 100;
+    const batches = Math.ceil(updates.length / CHUNK_SIZE);
+    for (let index = 0; index < updates.length; index += CHUNK_SIZE) {
+      const batch = Math.floor(index / CHUNK_SIZE) + 1;
+      try {
         await this.prisma.$transaction(
           updates.slice(index, index + CHUNK_SIZE),
         );
+      } catch (error) {
+        // Tell the admin exactly which batch stopped, so they know a retry is
+        // idempotent and which products may still hold the old price.
+        const rangeEnd = Math.min(index + CHUNK_SIZE, updates.length) - 1;
+        const batchError = new Error(
+          `Narx yangilash ${batch}/${batches}-batchda to'xtadi (statement ${index}-${rangeEnd}). Qayta urinish xavfsiz.`,
+        );
+        (batchError as any).cause = error;
+        throw batchError;
       }
     }
 
