@@ -24,6 +24,7 @@ import { resolveUploadsDir } from './common/utils/uploads-path';
 import { HealthController } from './health/health.controller';
 import { AiModule } from './ai/ai.module';
 import { BaskoModule } from './basko/basko.module';
+import { MediaModule } from './media/media.module';
 
 import { KeepAliveService } from './health/keep-alive.service';
 
@@ -44,6 +45,13 @@ const uploadsDir = resolveUploadsDir();
     ServeStaticModule.forRoot({
       rootPath: uploadsDir,
       serveRoot: '/uploads',
+      serveStaticOptions: {
+        maxAge: '365d',
+        immutable: true,
+        setHeaders: (res) => {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        },
+      },
     }),
     PrismaModule,
     UsersModule,
@@ -61,6 +69,7 @@ const uploadsDir = resolveUploadsDir();
     CacheModule,
     AiModule,
     BaskoModule,
+    MediaModule,
   ],
   providers: [
     KeepAliveService,

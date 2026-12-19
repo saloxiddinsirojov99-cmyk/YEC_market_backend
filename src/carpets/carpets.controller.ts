@@ -215,6 +215,34 @@ export class CarpetsController {
     return this.carpetsService.findMostLiked();
   }
 
+  @ApiOperation({ summary: 'Shu kolleksiyadagi 4 ta gilam (mahsulot sahifasi)' })
+  @Public()
+  @Get(':id/recommendations/collection')
+  getCollectionRecommendations(@Param('id') id: string) {
+    return this.carpetsService.findCollectionRecommendations(id);
+  }
+
+  @ApiOperation({ summary: "Bir xil o'lchamdagi 10 ta gilam (mahsulot sahifasi)" })
+  @Public()
+  @Get(':id/recommendations/same-dimensions')
+  getSameDimensionRecommendations(@Param('id') id: string) {
+    return this.carpetsService.findSameDimensionRecommendations(id);
+  }
+
+  @ApiOperation({ summary: "O'lchamga mos metraj gilamlar (mahsulot sahifasi)" })
+  @Public()
+  @Get(':id/recommendations/metraj-widths')
+  getMetrajWidthRecommendations(@Param('id') id: string) {
+    return this.carpetsService.findMetrajWidthRecommendations(id);
+  }
+
+  @ApiOperation({ summary: "Sizga yoqishi mumkin bo'lgan 10 ta gilam" })
+  @Public()
+  @Get(':id/recommendations/discover')
+  getDiscoverRecommendations(@Param('id') id: string) {
+    return this.carpetsService.findDiscoverRecommendations(id);
+  }
+
   @ApiOperation({ summary: 'Bitta gilamni olish' })
   @ApiResponse({ status: 200, description: "Gilam ma'lumoti." })
   @Public()

@@ -20,6 +20,14 @@ import { UpdateCarpetDto } from './dto/update-carpet.dto';
 import { CarpetInventoryStatus, CarpetType } from '@prisma/client';
 import { UpdateCarpetDiscountDto } from './dto/update-carpet-discount.dto';
 import { UpdateCarpetM2PriceDto } from './dto/update-carpet-m2-price.dto';
+import {
+  closestWidth,
+  getProductDimensions,
+  pickDistinct,
+  sharesDimension,
+  shuffle,
+  visualKey,
+} from './recommendation.util';
 import { normalizeCarpetName } from '../common/utils/carpet-name.util';
 import { existsSync, readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
@@ -1408,6 +1416,427 @@ export class CarpetsService implements OnModuleInit {
         .map((row) => this.transformCarpetResponse(row)),
       meta: { page: 1, limit: 10, total: ranked.length, totalPages: 1 },
     };
+  }
+
+  /**
+   * Loads a carpet that is publicly reachable, with everything the
+   * recommendation sections need. Mirrors findOne's visibility rules.
+   */
+  private async loadRecommendableCarpet(id: string) {
+    const carpet = await this.prisma.carpet.findUnique({
+      where: { id },
+      include: {
+        category: true,
+        rollInventories: true,
+        inventoryItems: {
+          where: { inventoryStatus: CarpetInventoryStatus.ACTIVE },
+        },
+        _count: { select: { inventoryItems: true } },
+      },
+    });
+
+    if (
+      !carpet ||
+      ((carpet.description ?? '').includes(METRAJ_TAG) &&
+        carpet.type !== 'ROLL') ||
+      !this.isPubliclyAvailable(carpet)
+    ) {
+      throw new NotFoundException('Gilam topilmadi.');
+    }
+    return carpet;
+  }
+
+  /** Public visibility conditions that can be expressed in a Prisma where. */
+  private recommendationBaseWhere(): any {
+    return {
+      isArchived: false,
+      OR: [
+        { description: null },
+        { NOT: { description: { contains: METRAJ_TAG } } },
+        { type: 'ROLL' },
+      ],
+    };
+  }
+
+  /** Full (relation-aware) visibility check applied after the query. */
+  private isRecommendationVisible(row: any): boolean {
+    if (!row || row.isArchived) return false;
+    if ((row.description ?? '').includes(METRAJ_TAG) && row.type !== 'ROLL') {
+      return false;
+    }
+    return this.isPubliclyAvailable(row);
+  }
+
+  private recommendationInclude() {
+    return {
+      category: true,
+      rollInventories: true,
+      inventoryItems: {
+        where: { inventoryStatus: CarpetInventoryStatus.ACTIVE },
+      },
+      _count: { select: { inventoryItems: true } },
+    } as any;
+  }
+
+  private toRecommendationList<T extends { id: string }>(
+    rows: T[],
+    limit: number,
+  ) {
+    return {
+      items: rows.slice(0, limit).map((row) => this.transformCarpetResponse(row)),
+      meta: {
+        page: 1,
+        limit,
+        total: Math.min(rows.length, limit),
+        totalPages: 1,
+      },
+    };
+  }
+
+  /**
+   * Section 1 - "Shu kolleksiyadagi gilamlar".
+   * Exactly `limit` products from the same collection key, exact dimension
+   * variants first (createdAt ASC), then random collection members.
+   */
+  async findCollectionRecommendations(id: string, limit = 4) {
+    const opened = await this.loadRecommendableCarpet(id);
+    const collectionName = this.extractCollectionName(opened.name);
+    const key = this.normalizeCollectionKey(collectionName);
+    if (!key) return this.toRecommendationList([], limit);
+
+    const firstWord =
+      collectionName
+        .split(/\s+/)
+        .map((word) => word.trim())
+        .find((word) => word && word.toLowerCase() !== 'new') ?? '';
+
+    const rows = await this.prisma.carpet.findMany({
+      where: {
+        AND: [
+          this.recommendationBaseWhere(),
+          { id: { not: id } },
+          firstWord
+            ? { name: { contains: firstWord, mode: 'insensitive' } }
+            : {},
+        ],
+      },
+      include: this.recommendationInclude(),
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      take: 400,
+    });
+
+    const sameCollection = rows.filter(
+      (row) =>
+        this.isRecommendationVisible(row) &&
+        this.normalizeCollectionKey(row.name) === key,
+    );
+
+    const openedDims = getProductDimensions(opened as any);
+    const exact = sameCollection
+      .filter((row) =>
+        sharesDimension(openedDims, getProductDimensions(row as any)),
+      )
+      .sort(
+        (a, b) =>
+          new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
+      );
+    const exactIds = new Set(exact.map((row) => row.id));
+    const rest = shuffle(
+      sameCollection.filter((row) => !exactIds.has(row.id)),
+    );
+
+    const picked = pickDistinct(
+      [...exact, ...rest],
+      limit,
+      (row) => visualKey(row as any),
+    );
+    return this.toRecommendationList(picked, limit);
+  }
+
+  /**
+   * Section 2 - "Shunga o'xshash gilamlar".
+   * Exactly `limit` products of the same kind (metraj vs ready) that share a
+   * real dimension with the opened product.
+   */
+  async findSameDimensionRecommendations(id: string, limit = 10) {
+    const opened = await this.loadRecommendableCarpet(id);
+    const dims = getProductDimensions(opened as any);
+    if (dims.keys.length === 0 && dims.widthsCm.length === 0) {
+      return this.toRecommendationList([], limit);
+    }
+
+    const mmPairs = dims.pairs.map((pair) => ({
+      widthMm: pair.widthCm * 10,
+      lengthMm: pair.lengthCm * 10,
+    }));
+    const openedSizes = Array.from(
+      new Set(
+        [
+          ...(opened.inventoryItems ?? []).map((item: any) => item.size),
+          (opened as any).size,
+        ].filter((size): size is string => Boolean(size && /\d/.test(size))),
+      ),
+    );
+
+    const dimensionFilter: any =
+      dims.kind === 'ROLL'
+        ? {
+            type: { in: ['ROLL', 'RETURN_ROLL'] },
+            rollInventories: {
+              some: {
+                widthCm: {
+                  in: dims.widthsCm.length
+                    ? dims.widthsCm
+                    : dims.pairs.map((pair) => pair.widthCm),
+                },
+              },
+            },
+          }
+        : {
+            type: { in: ['READY', 'RETURN_READY'] },
+            inventoryItems: {
+              some: {
+                inventoryStatus: CarpetInventoryStatus.ACTIVE,
+                OR: [
+                  ...mmPairs,
+                  ...(openedSizes.length
+                    ? [{ size: { in: openedSizes } }]
+                    : []),
+                ],
+              },
+            },
+          };
+
+    const rows = await this.prisma.carpet.findMany({
+      where: {
+        AND: [
+          this.recommendationBaseWhere(),
+          { id: { not: id } },
+          dimensionFilter,
+        ],
+      },
+      include: this.recommendationInclude(),
+      take: 300,
+    });
+
+    const candidates = shuffle(
+      rows.filter(
+        (row) =>
+          this.isRecommendationVisible(row) &&
+          sharesDimension(dims, getProductDimensions(row as any)),
+      ),
+    );
+
+    const picked = pickDistinct(candidates, limit, (row) =>
+      visualKey(row as any),
+    );
+    return this.toRecommendationList(picked, limit);
+  }
+
+  /**
+   * Section 3 - "Sizning o'lchamingiz uchun metraj gilamlar".
+   * Two groups derived from the opened product's dimensions. Each group
+   * targets a width (e.g. 3 m / 4 m), falls back to the closest width that
+   * really exists in the catalogue and returns up to 2 metraj carpets.
+   */
+  async findMetrajWidthRecommendations(id: string) {
+    const opened = await this.loadRecommendableCarpet(id);
+    const dims = getProductDimensions(opened as any);
+
+    let targets: number[] = [];
+    if (dims.kind === 'READY') {
+      // Use the primary variant's real size (e.g. 3x4 -> 3 m and 4 m groups)
+      // instead of mixing every variant of the same carpet.
+      const primary = dims.pairs[0];
+      targets = primary
+        ? [primary.widthCm, primary.lengthCm].filter(
+            (value) => value >= 60 && value <= 500,
+          )
+        : [];
+    } else {
+      targets = [...dims.widthsCm].sort((a, b) => b - a);
+    }
+
+    targets = Array.from(new Set(targets)).slice(0, 2);
+    if (targets.length === 0) targets = [300, 400];
+    if (targets.length === 1) {
+      targets.push(Math.min(500, targets[0] + 100));
+    }
+
+    const widthGroups = await this.prisma.rollInventory.groupBy({
+      by: ['widthCm'],
+      _count: { _all: true },
+    });
+    const availableWidths = widthGroups
+      .map((group) => Number(group.widthCm))
+      .filter((width) => Number.isFinite(width) && width >= 60 && width <= 500);
+
+    const usedIds = new Set<string>([opened.id]);
+    const groups: Array<{
+      key: string;
+      label: string;
+      targetWidthCm: number;
+      widthCm: number | null;
+      items: any[];
+    }> = [];
+
+    const formatWidth = (cm: number) =>
+      `${(cm / 100).toString().replace('.', ',')} metrli metraj gilamlar`;
+
+    for (let index = 0; index < targets.length; index += 1) {
+      const target = targets[index];
+      // Prefer a different width for the second group so both groups do not
+      // show the same roll type; closestWidth falls back to the same width
+      // when no alternative exists.
+      const usedWidths = groups
+        .map((group) => group.widthCm)
+        .filter((width): width is number => Boolean(width));
+      const width = closestWidth(target, availableWidths, usedWidths);
+      const groupKey = index === 0 ? 'A' : 'B';
+
+      if (!width) {
+        groups.push({
+          key: groupKey,
+          label: formatWidth(target),
+          targetWidthCm: target,
+          widthCm: null,
+          items: [],
+        });
+        continue;
+      }
+
+      const rolls = await this.prisma.rollInventory.findMany({
+        where: {
+          widthCm: width,
+          carpet: {
+            is: {
+              AND: [
+                this.recommendationBaseWhere(),
+                { type: { in: ['ROLL', 'RETURN_ROLL'] } },
+              ],
+            },
+          },
+        },
+        include: {
+          carpet: { include: this.recommendationInclude() },
+        },
+        take: 120,
+      });
+
+      const byCarpet = new Map<string, { id: string; carpet: any; roll: any }>();
+      for (const roll of rolls) {
+        const carpet = (roll as any).carpet;
+        if (!carpet || usedIds.has(carpet.id)) continue;
+        if (Number(roll.currentLengthCm) - Number(roll.reservedLengthCm) <= 0) {
+          continue;
+        }
+        if (!this.isRecommendationVisible(carpet)) continue;
+        if (!byCarpet.has(carpet.id)) {
+          byCarpet.set(carpet.id, { id: carpet.id, carpet, roll });
+        }
+      }
+
+      const candidates = shuffle(Array.from(byCarpet.values()));
+      const picked = pickDistinct(candidates, 2, ({ carpet }) =>
+        visualKey(carpet),
+      );
+      picked.forEach(({ carpet }) => usedIds.add(carpet.id));
+
+      groups.push({
+        key: groupKey,
+        label: formatWidth(width),
+        targetWidthCm: target,
+        widthCm: width,
+        items: picked.map(({ carpet, roll }) => ({
+          id: carpet.id,
+          name: carpet.name,
+          designCode: carpet.designCode ?? null,
+          uniqueCode: carpet.uniqueCode ?? null,
+          patternCode: carpet.patternCode ?? null,
+          image: carpet.images?.[0] ?? null,
+          images: carpet.images ?? [],
+          category: carpet.category?.name ?? null,
+          widthCm: Number(roll.widthCm),
+          availableLengthCm: Math.max(
+            0,
+            Number(roll.currentLengthCm) - Number(roll.reservedLengthCm),
+          ),
+          pricePerM2: Number(roll.pricePerM2),
+          discountPercent: carpet.discountPercent ?? 0,
+        })),
+      });
+    }
+
+    return { groups };
+  }
+
+  /**
+   * Section 5 - "Sizga yoqishi mumkin".
+   * `limit` random products spread across different categories.
+   */
+  async findDiscoverRecommendations(id: string, limit = 10) {
+    await this.loadRecommendableCarpet(id);
+
+    const categories = await this.prisma.category.findMany({
+      select: { id: true, name: true },
+    });
+    const orderedCategories = shuffle(categories);
+
+    const perCategory = await Promise.all(
+      orderedCategories.map(async (category) => {
+        const rows = await this.prisma.carpet.findMany({
+          where: {
+            AND: [
+              this.recommendationBaseWhere(),
+              { id: { not: id } },
+              { categoryId: category.id },
+            ],
+          },
+          include: this.recommendationInclude(),
+          orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+          take: 12,
+        });
+        const visible = rows.filter((row) => this.isRecommendationVisible(row));
+        return pickDistinct(shuffle(visible), 2, (row) =>
+          visualKey(row as any),
+        );
+      }),
+    );
+
+    const merged: any[] = [];
+    // Interleave categories so the first cards are already diverse.
+    for (let round = 0; round < 2; round += 1) {
+      for (const group of perCategory) {
+        if (group[round]) merged.push(group[round]);
+      }
+    }
+
+    let picked = pickDistinct(merged, limit, (row) =>
+      String(row.name ?? row.id).trim().toLowerCase(),
+    );
+    if (picked.length < limit) {
+      const rows = await this.prisma.carpet.findMany({
+        where: {
+          AND: [this.recommendationBaseWhere(), { id: { not: id } }],
+        },
+        include: this.recommendationInclude(),
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+        take: 120,
+      });
+      const visible = rows.filter(
+        (row) =>
+          this.isRecommendationVisible(row) &&
+          !picked.some((item) => item.id === row.id),
+      );
+      picked = [
+        ...picked,
+        ...pickDistinct(shuffle(visible), limit - picked.length, (row) =>
+          String(row.name ?? row.id).trim().toLowerCase(),
+        ),
+      ];
+    }
+
+    return this.toRecommendationList(picked, limit);
   }
 
   async findOne(id: string, userId?: string, role?: string) {
