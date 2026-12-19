@@ -2223,58 +2223,80 @@ export class CarpetsService implements OnModuleInit {
 
     // Each entry is a function of the transaction client so the whole batch
     // can run inside one interactive transaction with an explicit timeout.
+    // Statements are grouped instead of one-per-carpet: a 279-carpet
+    // collection used to need ~560 single-row updates (~60 s, cancelled by
+    // the browser). Grouping keeps the same outcome with a few dozen bulk
+    // statements.
     const updates: ((client: any) => Promise<unknown>)[] = [];
+    const rollIds: string[] = [];
+    const readyItemGroups = new Map<number, string[]>();
+    const readyCarpetGroups = new Map<number, string[]>();
 
     for (const carpet of targetCarpets) {
       if (carpet.type === 'ROLL') {
-        if (Number(carpet.price) !== m2Price) {
-          updates.push((client) =>
-            client.carpet.update({
-              where: { id: carpet.id },
-              data: { price: m2Price },
-            }),
-          );
-        }
-        updates.push((client) =>
-          client.rollInventory.updateMany({
-            where: { carpetId: carpet.id },
-            data: { pricePerM2: m2Price },
-          }),
-        );
-      } else {
-        const area = this.parseAreaFromSize(
-          carpet.size,
-          carpet.widthMm,
-          carpet.lengthMm,
-        );
-        if (!area || area <= 0) continue;
-
-        const nextPrice = Math.round(m2Price * area);
-        if (!Number.isFinite(nextPrice) || nextPrice <= 0) continue;
-
-        if (Number(carpet.price) !== nextPrice) {
-          updates.push((client) =>
-            client.carpet.update({
-              where: { id: carpet.id },
-              data: { price: nextPrice },
-            }),
-          );
-        }
-
-        updates.push((client) =>
-          client.inventoryItem.updateMany({
-            where: { carpetId: carpet.id },
-            data: { piecePrice: nextPrice, pricePerM2: m2Price },
-          }),
-        );
+        rollIds.push(carpet.id);
+        continue;
       }
+
+      const area = this.parseAreaFromSize(
+        carpet.size,
+        carpet.widthMm,
+        carpet.lengthMm,
+      );
+      if (!area || area <= 0) continue;
+
+      const nextPrice = Math.round(m2Price * area);
+      if (!Number.isFinite(nextPrice) || nextPrice <= 0) continue;
+
+      const itemIds = readyItemGroups.get(nextPrice) ?? [];
+      itemIds.push(carpet.id);
+      readyItemGroups.set(nextPrice, itemIds);
+
+      if (Number(carpet.price) !== nextPrice) {
+        const carpetIds = readyCarpetGroups.get(nextPrice) ?? [];
+        carpetIds.push(carpet.id);
+        readyCarpetGroups.set(nextPrice, carpetIds);
+      }
+    }
+
+    if (rollIds.length > 0) {
+      updates.push((client) =>
+        client.carpet.updateMany({
+          where: { id: { in: rollIds } },
+          data: { price: m2Price },
+        }),
+      );
+      updates.push((client) =>
+        client.rollInventory.updateMany({
+          where: { carpetId: { in: rollIds } },
+          data: { pricePerM2: m2Price },
+        }),
+      );
+    }
+
+    for (const [nextPrice, ids] of readyCarpetGroups) {
+      updates.push((client) =>
+        client.carpet.updateMany({
+          where: { id: { in: ids } },
+          data: { price: nextPrice },
+        }),
+      );
+    }
+
+    for (const [nextPrice, ids] of readyItemGroups) {
+      updates.push((client) =>
+        client.inventoryItem.updateMany({
+          where: { carpetId: { in: ids } },
+          data: { piecePrice: nextPrice, pricePerM2: m2Price },
+        }),
+      );
     }
 
     // One giant transaction (thousands of statements for a big collection)
     // times out on the pooled database and surfaces as HTTP 500. Run small
     // batches instead: every statement writes the same m2 price, so the
     // committed batches stay consistent and a retry is always safe.
-    const CHUNK_SIZE = 50;
+    const CHUNK_SIZE = 100;
     const MAX_ATTEMPTS = 3;
     const batches = Math.ceil(updates.length / CHUNK_SIZE);
     for (let index = 0; index < updates.length; index += CHUNK_SIZE) {

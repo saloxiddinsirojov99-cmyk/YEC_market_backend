@@ -12,12 +12,20 @@ describe('m2 price batch update', () => {
   let batchSizes: number[];
   let currentCount: number;
 
-  const carpetRow = (id: string, price = 100) => ({
+  // Distinct sizes create distinct piece prices, so every carpet produces
+  // both a carpet update group and an inventory update group.
+  const carpetRow = (id: string, price = 100, index = 0) => ({
     id,
     name: 'Test',
     type: 'READY',
     price,
-    inventoryItems: [{ size: '200x300', widthMm: 2000, lengthMm: 3000 }],
+    inventoryItems: [
+      {
+        size: `${200 + index}x300`,
+        widthMm: 2000 + index * 10,
+        lengthMm: 3000,
+      },
+    ],
     category: null,
   });
 
@@ -27,7 +35,7 @@ describe('m2 price batch update', () => {
   };
 
   const txClient = {
-    carpet: { update: jest.fn(count) },
+    carpet: { updateMany: jest.fn(count) },
     inventoryItem: { updateMany: jest.fn(count) },
     rollInventory: { updateMany: jest.fn(count) },
   };
@@ -71,9 +79,9 @@ describe('m2 price batch update', () => {
     service = module.get<CarpetsService>(CarpetsService);
   });
 
-  it('runs large collections in batches of at most 50 statements with a 30s transaction timeout', async () => {
+  it('groups statements and runs batches of at most 100 with a 30s transaction timeout', async () => {
     prisma.carpet.findMany.mockResolvedValue(
-      Array.from({ length: 250 }, (_, index) => carpetRow(`c${index}`)),
+      Array.from({ length: 250 }, (_, index) => carpetRow(`c${index}`, 100, index)),
     );
 
     const result = await service.updateM2PriceByNames({
@@ -81,30 +89,46 @@ describe('m2 price batch update', () => {
       m2Price: 1000,
     } as any);
 
-    // 250 carpets x 2 statements = 500 statements -> 10 batches.
-    expect(batchSizes).toHaveLength(10);
-    for (const size of batchSizes) expect(size).toBeLessThanOrEqual(50);
+    // 250 carpets x 2 grouped statements = 500 statements -> 5 batches.
+    expect(batchSizes).toHaveLength(5);
+    for (const size of batchSizes) expect(size).toBeLessThanOrEqual(100);
     expect(tx.mock.calls[0][1]).toEqual({ timeout: 30000, maxWait: 10000 });
     expect(result.updatedCount).toBe(250);
   });
 
+  it('collapses a whole collection into a handful of bulk statements', async () => {
+    // Same size for every carpet -> one price group.
+    prisma.carpet.findMany.mockResolvedValue(
+      Array.from({ length: 279 }, (_, index) => ({
+        ...carpetRow(`c${index}`),
+        inventoryItems: [{ size: '200x300', widthMm: 2000, lengthMm: 3000 }],
+      })),
+    );
+
+    await service.updateM2PriceByNames({ names: ['Test'], m2Price: 1000 } as any);
+
+    expect(batchSizes).toEqual([2]);
+    expect(txClient.carpet.updateMany).toHaveBeenCalledTimes(1);
+    expect(txClient.carpet.updateMany.mock.calls[0][0].where.id.in).toHaveLength(279);
+  });
+
   it('retries a transiently failing batch and finishes the whole update', async () => {
     prisma.carpet.findMany.mockResolvedValue(
-      Array.from({ length: 100 }, (_, index) => carpetRow(`c${index}`)),
+      Array.from({ length: 150 }, (_, index) => carpetRow(`c${index}`, 100, index)),
     );
     tx.mockRejectedValueOnce(new Error('pool timeout'));
 
     await expect(
       service.updateM2PriceByNames({ names: ['Test'], m2Price: 1000 } as any),
-    ).resolves.toMatchObject({ updatedCount: 100 });
+    ).resolves.toMatchObject({ updatedCount: 150 });
 
-    // 4 batches + 1 retry of the first one.
-    expect(tx).toHaveBeenCalledTimes(5);
+    // 3 batches + 1 retry of the first one.
+    expect(tx).toHaveBeenCalledTimes(4);
   });
 
   it('reports the failing batch with its real reason after retries', async () => {
     prisma.carpet.findMany.mockResolvedValue(
-      Array.from({ length: 250 }, (_, index) => carpetRow(`c${index}`)),
+      Array.from({ length: 250 }, (_, index) => carpetRow(`c${index}`, 100, index)),
     );
     tx.mockResolvedValueOnce(undefined).mockRejectedValue(
       new Error('Transaction expired'),
@@ -117,16 +141,16 @@ describe('m2 price batch update', () => {
       caught = error;
     }
 
-    expect(caught?.message).toMatch(/2\/10-batchda/);
+    expect(caught?.message).toMatch(/2\/5-batchda/);
     expect(caught?.getResponse?.().diagnostics).toMatchObject({
       requestId: expect.any(String),
       httpStatus: 422,
       prismaCode: 'UNKNOWN',
       errorType: 'Error',
       batch: 2,
-      batches: 10,
-      statementFrom: 50,
-      statementTo: 99,
+      batches: 5,
+      statementFrom: 100,
+      statementTo: 199,
       reason: 'Transaction expired',
     });
 
@@ -140,7 +164,7 @@ describe('m2 price batch update', () => {
 
     await service.updateM2PriceByNames({ names: ['Test'], m2Price: 1000 } as any);
 
-    expect(txClient.carpet.update).not.toHaveBeenCalled();
+    expect(txClient.carpet.updateMany).not.toHaveBeenCalled();
     expect(txClient.inventoryItem.updateMany).toHaveBeenCalled();
     expect(batchSizes).toEqual([1]);
   });
