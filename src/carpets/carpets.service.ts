@@ -2262,12 +2262,21 @@ export class CarpetsService implements OnModuleInit {
     }
 
     if (updates.length > 0) {
-      await this.prisma.$transaction(updates);
+      // One giant transaction (thousands of statements for a big collection)
+      // times out on the pooled database and surfaces as HTTP 500. Chunk it:
+      // every statement sets the same m2 price, so re-running after a partial
+      // failure simply completes the update.
+      const CHUNK_SIZE = 100;
+      for (let index = 0; index < updates.length; index += CHUNK_SIZE) {
+        await this.prisma.$transaction(
+          updates.slice(index, index + CHUNK_SIZE),
+        );
+      }
     }
 
     return {
       m2Price: Math.round(m2Price * 100) / 100,
-      updatedCount: updates.length,
+      updatedCount: targetCarpets.length,
       names: uniqueNames,
     };
   }
