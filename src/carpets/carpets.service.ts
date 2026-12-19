@@ -5,6 +5,7 @@ import {
   NotFoundException,
   OnModuleInit,
   ForbiddenException,
+  UnprocessableEntityException,
 } from '@nestjs/common';
 import { CacheService } from '../common/cache.service';
 import { normalizeSearchValue } from '../common/utils/search.util';
@@ -2294,16 +2295,18 @@ export class CarpetsService implements OnModuleInit {
       if (lastError) {
         const reason =
           lastError instanceof Error ? lastError.message : String(lastError);
-        // Render logs keep the full reason; the admin sees the batch range.
+        const code = (lastError as any)?.code ?? 'UNKNOWN';
+        // Render logs keep the full stack; the admin gets the Prisma code and
+        // a short reason (no credentials or connection strings are exposed).
         console.error(
           `[m2-price] batch ${batch}/${batches} failed after ${MAX_ATTEMPTS} attempts:`,
           lastError,
         );
-        const batchError = new Error(
-          `Narx yangilash ${batch}/${batches}-batchda to'xtadi (statement ${index}-${rangeEnd}): ${reason}. Qayta urinish xavfsiz.`,
-        );
-        (batchError as any).cause = lastError;
-        throw batchError;
+        throw new UnprocessableEntityException({
+          message: `Narx yangilash ${batch}/${batches}-batchda to'xtadi (statement ${index}-${rangeEnd}). Qayta urinish xavfsiz.`,
+          code,
+          reason: reason.slice(0, 200),
+        });
       }
     }
 
