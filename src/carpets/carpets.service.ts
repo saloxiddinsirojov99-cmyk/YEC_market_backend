@@ -2221,20 +2221,22 @@ export class CarpetsService implements OnModuleInit {
         return keys.includes(colKey);
       });
 
-    const updates: any[] = [];
+    // Each entry is a function of the transaction client so the whole batch
+    // can run inside one interactive transaction with an explicit timeout.
+    const updates: ((client: any) => Promise<unknown>)[] = [];
 
     for (const carpet of targetCarpets) {
       if (carpet.type === 'ROLL') {
         if (Number(carpet.price) !== m2Price) {
-          updates.push(
-            this.prisma.carpet.update({
+          updates.push((client) =>
+            client.carpet.update({
               where: { id: carpet.id },
               data: { price: m2Price },
             }),
           );
         }
-        updates.push(
-          this.prisma.rollInventory.updateMany({
+        updates.push((client) =>
+          client.rollInventory.updateMany({
             where: { carpetId: carpet.id },
             data: { pricePerM2: m2Price },
           }),
@@ -2251,16 +2253,16 @@ export class CarpetsService implements OnModuleInit {
         if (!Number.isFinite(nextPrice) || nextPrice <= 0) continue;
 
         if (Number(carpet.price) !== nextPrice) {
-          updates.push(
-            this.prisma.carpet.update({
+          updates.push((client) =>
+            client.carpet.update({
               where: { id: carpet.id },
               data: { price: nextPrice },
             }),
           );
         }
 
-        updates.push(
-          this.prisma.inventoryItem.updateMany({
+        updates.push((client) =>
+          client.inventoryItem.updateMany({
             where: { carpetId: carpet.id },
             data: { piecePrice: nextPrice, pricePerM2: m2Price },
           }),
@@ -2283,7 +2285,15 @@ export class CarpetsService implements OnModuleInit {
 
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
         try {
-          await this.prisma.$transaction(slice);
+          // Interactive transaction with an explicit 30s timeout: the Prisma
+          // default is 5s and a 50-statement batch measured 5.34s in
+          // production (P2028). Statements run in parallel to stay short.
+          await this.prisma.$transaction(
+            async (tx) => {
+              await Promise.all(slice.map((run) => run(tx)));
+            },
+            { timeout: 30000, maxWait: 10000 },
+          );
           lastError = null;
           break;
         } catch (error) {

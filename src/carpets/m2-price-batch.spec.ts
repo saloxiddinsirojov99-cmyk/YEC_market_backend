@@ -9,6 +9,8 @@ import { UniversalSearchService } from './universal-search.service';
 describe('m2 price batch update', () => {
   let service: CarpetsService;
   let tx: jest.Mock;
+  let batchSizes: number[];
+  let currentCount: number;
 
   const carpetRow = (id: string, price = 100) => ({
     id,
@@ -18,6 +20,17 @@ describe('m2 price batch update', () => {
     inventoryItems: [{ size: '200x300', widthMm: 2000, lengthMm: 3000 }],
     category: null,
   });
+
+  const count = () => {
+    currentCount += 1;
+    return Promise.resolve();
+  };
+
+  const txClient = {
+    carpet: { update: jest.fn(count) },
+    inventoryItem: { updateMany: jest.fn(count) },
+    rollInventory: { updateMany: jest.fn(count) },
+  };
 
   const prisma = {
     carpet: {
@@ -33,8 +46,16 @@ describe('m2 price batch update', () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    batchSizes = [];
+    currentCount = 0;
     tx = prisma.$transaction as jest.Mock;
-    tx.mockResolvedValue([]);
+    tx.mockImplementation(async (fn: any) => {
+      if (typeof fn !== 'function') return [];
+      currentCount = 0;
+      const result = await fn(txClient);
+      batchSizes.push(currentCount);
+      return result;
+    });
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -50,7 +71,7 @@ describe('m2 price batch update', () => {
     service = module.get<CarpetsService>(CarpetsService);
   });
 
-  it('splits a large collection into batches of at most 50 statements', async () => {
+  it('runs large collections in batches of at most 50 statements with a 30s transaction timeout', async () => {
     prisma.carpet.findMany.mockResolvedValue(
       Array.from({ length: 250 }, (_, index) => carpetRow(`c${index}`)),
     );
@@ -61,10 +82,9 @@ describe('m2 price batch update', () => {
     } as any);
 
     // 250 carpets x 2 statements = 500 statements -> 10 batches.
-    expect(tx).toHaveBeenCalledTimes(10);
-    for (const call of tx.mock.calls) {
-      expect(call[0].length).toBeLessThanOrEqual(50);
-    }
+    expect(batchSizes).toHaveLength(10);
+    for (const size of batchSizes) expect(size).toBeLessThanOrEqual(50);
+    expect(tx.mock.calls[0][1]).toEqual({ timeout: 30000, maxWait: 10000 });
     expect(result.updatedCount).toBe(250);
   });
 
@@ -72,13 +92,13 @@ describe('m2 price batch update', () => {
     prisma.carpet.findMany.mockResolvedValue(
       Array.from({ length: 100 }, (_, index) => carpetRow(`c${index}`)),
     );
-    // 200 statements -> 4 batches; the first attempt of batch 1 fails once.
-    tx.mockRejectedValueOnce(new Error('pool timeout')).mockResolvedValue([]);
+    tx.mockRejectedValueOnce(new Error('pool timeout'));
 
     await expect(
       service.updateM2PriceByNames({ names: ['Test'], m2Price: 1000 } as any),
     ).resolves.toMatchObject({ updatedCount: 100 });
 
+    // 4 batches + 1 retry of the first one.
     expect(tx).toHaveBeenCalledTimes(5);
   });
 
@@ -86,7 +106,9 @@ describe('m2 price batch update', () => {
     prisma.carpet.findMany.mockResolvedValue(
       Array.from({ length: 250 }, (_, index) => carpetRow(`c${index}`)),
     );
-    tx.mockResolvedValueOnce([]).mockRejectedValue(new Error('database timeout'));
+    tx.mockResolvedValueOnce(undefined).mockRejectedValue(
+      new Error('Transaction expired'),
+    );
 
     let caught: any = null;
     try {
@@ -105,7 +127,7 @@ describe('m2 price batch update', () => {
       batches: 10,
       statementFrom: 50,
       statementTo: 99,
-      reason: 'database timeout',
+      reason: 'Transaction expired',
     });
 
     // First batch committed, the second one failed all 3 attempts.
@@ -118,8 +140,8 @@ describe('m2 price batch update', () => {
 
     await service.updateM2PriceByNames({ names: ['Test'], m2Price: 1000 } as any);
 
-    expect(prisma.carpet.update).not.toHaveBeenCalled();
-    expect(prisma.inventoryItem.updateMany).toHaveBeenCalled();
-    expect(tx).toHaveBeenCalledTimes(1);
+    expect(txClient.carpet.update).not.toHaveBeenCalled();
+    expect(txClient.inventoryItem.updateMany).toHaveBeenCalled();
+    expect(batchSizes).toEqual([1]);
   });
 });
