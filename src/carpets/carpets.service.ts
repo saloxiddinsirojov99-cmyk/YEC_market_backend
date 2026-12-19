@@ -7,6 +7,7 @@ import {
   ForbiddenException,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import { randomUUID } from 'crypto';
 import { CacheService } from '../common/cache.service';
 import { normalizeSearchValue } from '../common/utils/search.util';
 import { PrismaService } from '../prisma/prisma.service';
@@ -2142,6 +2143,7 @@ export class CarpetsService implements OnModuleInit {
   }
 
   async updateM2PriceByNames(dto: UpdateCarpetM2PriceDto) {
+    const requestId = randomUUID();
     const uniqueNames = Array.from(
       new Set(
         (dto.names ?? [])
@@ -2293,19 +2295,37 @@ export class CarpetsService implements OnModuleInit {
       }
 
       if (lastError) {
-        const reason =
+        const rawReason =
           lastError instanceof Error ? lastError.message : String(lastError);
+        const reason = rawReason
+          .replace(/postgres(ql)?:\/\/\S+/gi, '[redacted]')
+          .replace(/password=\S+/gi, 'password=[redacted]')
+          .slice(0, 200);
         const code = (lastError as any)?.code ?? 'UNKNOWN';
-        // Render logs keep the full stack; the admin gets the Prisma code and
-        // a short reason (no credentials or connection strings are exposed).
+        const errorType =
+          (lastError as any)?.constructor?.name ?? typeof lastError;
+        const stack =
+          lastError instanceof Error ? lastError.stack : String(lastError);
+
+        // Full stack trace stays in the server logs (Render), together with a
+        // unique request id that also appears in the admin response.
         console.error(
-          `[m2-price] batch ${batch}/${batches} failed after ${MAX_ATTEMPTS} attempts:`,
-          lastError,
+          `[m2-price][${requestId}] batch ${batch}/${batches} statements ${index}-${rangeEnd} failed after ${MAX_ATTEMPTS} attempts | prismaCode=${code} | errorType=${errorType} | reason=${reason}\n${stack ?? ''}`,
         );
+
         throw new UnprocessableEntityException({
           message: `Narx yangilash ${batch}/${batches}-batchda to'xtadi (statement ${index}-${rangeEnd}). Qayta urinish xavfsiz.`,
-          code,
-          reason: reason.slice(0, 200),
+          diagnostics: {
+            requestId,
+            httpStatus: 422,
+            prismaCode: code,
+            errorType,
+            batch,
+            batches,
+            statementFrom: index,
+            statementTo: rangeEnd,
+            reason,
+          },
         });
       }
     }

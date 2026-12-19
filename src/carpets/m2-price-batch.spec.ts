@@ -88,9 +88,25 @@ describe('m2 price batch update', () => {
     );
     tx.mockResolvedValueOnce([]).mockRejectedValue(new Error('database timeout'));
 
-    await expect(
-      service.updateM2PriceByNames({ names: ['Test'], m2Price: 1000 } as any),
-    ).rejects.toThrow(/2\/10-batchda.*database timeout/);
+    let caught: any = null;
+    try {
+      await service.updateM2PriceByNames({ names: ['Test'], m2Price: 1000 } as any);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught?.message).toMatch(/2\/10-batchda/);
+    expect(caught?.getResponse?.().diagnostics).toMatchObject({
+      requestId: expect.any(String),
+      httpStatus: 422,
+      prismaCode: 'UNKNOWN',
+      errorType: 'Error',
+      batch: 2,
+      batches: 10,
+      statementFrom: 50,
+      statementTo: 99,
+      reason: 'database timeout',
+    });
 
     // First batch committed, the second one failed all 3 attempts.
     expect(tx).toHaveBeenCalledTimes(4);
