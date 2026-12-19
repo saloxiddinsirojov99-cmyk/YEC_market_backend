@@ -1469,13 +1469,42 @@ export class CarpetsService implements OnModuleInit {
 
   private recommendationInclude() {
     return {
-      category: true,
-      rollInventories: true,
+      category: { select: { id: true, name: true } },
+      rollInventories: {
+        select: {
+          id: true,
+          widthCm: true,
+          currentLengthCm: true,
+          reservedLengthCm: true,
+          pricePerM2: true,
+        },
+      },
       inventoryItems: {
         where: { inventoryStatus: CarpetInventoryStatus.ACTIVE },
+        select: { size: true, widthMm: true, lengthMm: true },
       },
       _count: { select: { inventoryItems: true } },
     } as any;
+  }
+
+  /** Roll widths rarely change; cache the distinct list for a few minutes. */
+  private static rollWidthCache: { expiresAt: number; widths: number[] } | null =
+    null;
+
+  private async getAvailableRollWidths(): Promise<number[]> {
+    const now = Date.now();
+    const cached = CarpetsService.rollWidthCache;
+    if (cached && cached.expiresAt > now) return cached.widths;
+
+    const widthGroups = await this.prisma.rollInventory.groupBy({
+      by: ['widthCm'],
+      _count: { _all: true },
+    });
+    const widths = widthGroups
+      .map((group) => Number(group.widthCm))
+      .filter((width) => Number.isFinite(width) && width >= 60 && width <= 500);
+    CarpetsService.rollWidthCache = { expiresAt: now + 5 * 60 * 1000, widths };
+    return widths;
   }
 
   private toRecommendationList<T extends { id: string }>(
@@ -1522,7 +1551,7 @@ export class CarpetsService implements OnModuleInit {
       },
       include: this.recommendationInclude(),
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      take: 400,
+      take: 160,
     });
 
     const sameCollection = rows.filter(
@@ -1616,7 +1645,7 @@ export class CarpetsService implements OnModuleInit {
         ],
       },
       include: this.recommendationInclude(),
-      take: 300,
+      take: 120,
     });
 
     const candidates = shuffle(
@@ -1663,13 +1692,7 @@ export class CarpetsService implements OnModuleInit {
       targets.push(Math.min(500, targets[0] + 100));
     }
 
-    const widthGroups = await this.prisma.rollInventory.groupBy({
-      by: ['widthCm'],
-      _count: { _all: true },
-    });
-    const availableWidths = widthGroups
-      .map((group) => Number(group.widthCm))
-      .filter((width) => Number.isFinite(width) && width >= 60 && width <= 500);
+    const availableWidths = await this.getAvailableRollWidths();
 
     const usedIds = new Set<string>([opened.id]);
     const groups: Array<{
@@ -1720,7 +1743,7 @@ export class CarpetsService implements OnModuleInit {
         include: {
           carpet: { include: this.recommendationInclude() },
         },
-        take: 120,
+        take: 60,
       });
 
       const byCarpet = new Map<string, { id: string; carpet: any; roll: any }>();
