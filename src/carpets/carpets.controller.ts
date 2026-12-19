@@ -201,6 +201,13 @@ export class CarpetsController {
     return { success: true, data };
   }
 
+  @ApiOperation({ summary: "Eng ko'p qidirilgan bo'limi uchun 10 ta gilam" })
+  @Public()
+  @Get('most-searched')
+  getMostSearched() {
+    return this.carpetsService.findMostSearched();
+  }
+
   @ApiOperation({ summary: 'Bitta gilamni olish' })
   @ApiResponse({ status: 200, description: "Gilam ma'lumoti." })
   @Public()

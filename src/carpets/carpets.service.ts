@@ -1282,6 +1282,55 @@ export class CarpetsService implements OnModuleInit {
     };
   }
 
+  /**
+   * "Eng ko'p qidirilgan" showcase: exactly the 10 oldest eligible carpets
+   * (createdAt ASC). The selection rule is intentionally not exposed in the UI
+   * label - visitors only see "Eng ko'p qidirilgan".
+   */
+  async findMostSearched() {
+    const rows = await this.prisma.carpet.findMany({
+      where: {
+        isArchived: false,
+        OR: [
+          { description: null },
+          { NOT: { description: { contains: METRAJ_TAG } } },
+        ],
+        AND: [
+          {
+            OR: [
+              { type: { in: ['ROLL', 'RETURN_ROLL'] } },
+              {
+                type: { in: ['READY', 'RETURN_READY'] },
+                OR: [
+                  {
+                    inventoryItems: {
+                      some: { inventoryStatus: CarpetInventoryStatus.ACTIVE },
+                    },
+                  },
+                  { inventoryItems: { none: {} } },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      include: {
+        category: true,
+        rollInventories: true,
+        inventoryItems: {
+          where: { inventoryStatus: CarpetInventoryStatus.ACTIVE },
+        },
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      take: 10,
+    });
+
+    return {
+      items: rows.map((row) => this.transformCarpetResponse(row)),
+      meta: { page: 1, limit: 10, total: rows.length, totalPages: 1 },
+    };
+  }
+
   async findOne(id: string, userId?: string, role?: string) {
     const carpet = await this.prisma.carpet.findUnique({
       where: { id },
