@@ -1683,7 +1683,9 @@ export class CarpetsService implements OnModuleInit {
           )
         : [];
     } else {
-      targets = [...dims.widthsCm].sort((a, b) => b - a);
+      // The section is about 3 m and 4 m rolls; a roll product has no single
+      // piece dimension to derive them from.
+      targets = [300, 400];
     }
 
     targets = Array.from(new Set(targets)).slice(0, 2);
@@ -1708,13 +1710,9 @@ export class CarpetsService implements OnModuleInit {
 
     for (let index = 0; index < targets.length; index += 1) {
       const target = targets[index];
-      // Prefer a different width for the second group so both groups do not
-      // show the same roll type; closestWidth falls back to the same width
-      // when no alternative exists.
-      const usedWidths = groups
-        .map((group) => group.widthCm)
-        .filter((width): width is number => Boolean(width));
-      const width = closestWidth(target, availableWidths, usedWidths);
+      // Strict width match: the 3 m group only contains 300 cm rolls and the
+      // 4 m group only 400 cm rolls. Never fill a group with another width.
+      const width = availableWidths.includes(target) ? target : null;
       const groupKey = index === 0 ? 'A' : 'B';
 
       if (!width) {
