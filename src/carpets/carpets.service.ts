@@ -2269,22 +2269,40 @@ export class CarpetsService implements OnModuleInit {
     // times out on the pooled database and surfaces as HTTP 500. Run small
     // batches instead: every statement writes the same m2 price, so the
     // committed batches stay consistent and a retry is always safe.
-    const CHUNK_SIZE = 100;
+    const CHUNK_SIZE = 50;
+    const MAX_ATTEMPTS = 3;
     const batches = Math.ceil(updates.length / CHUNK_SIZE);
     for (let index = 0; index < updates.length; index += CHUNK_SIZE) {
       const batch = Math.floor(index / CHUNK_SIZE) + 1;
-      try {
-        await this.prisma.$transaction(
-          updates.slice(index, index + CHUNK_SIZE),
+      const slice = updates.slice(index, index + CHUNK_SIZE);
+      const rangeEnd = Math.min(index + CHUNK_SIZE, updates.length) - 1;
+      let lastError: unknown = null;
+
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+        try {
+          await this.prisma.$transaction(slice);
+          lastError = null;
+          break;
+        } catch (error) {
+          lastError = error;
+          if (attempt < MAX_ATTEMPTS) {
+            await new Promise((resolve) => setTimeout(resolve, attempt * 400));
+          }
+        }
+      }
+
+      if (lastError) {
+        const reason =
+          lastError instanceof Error ? lastError.message : String(lastError);
+        // Render logs keep the full reason; the admin sees the batch range.
+        console.error(
+          `[m2-price] batch ${batch}/${batches} failed after ${MAX_ATTEMPTS} attempts:`,
+          lastError,
         );
-      } catch (error) {
-        // Tell the admin exactly which batch stopped, so they know a retry is
-        // idempotent and which products may still hold the old price.
-        const rangeEnd = Math.min(index + CHUNK_SIZE, updates.length) - 1;
         const batchError = new Error(
-          `Narx yangilash ${batch}/${batches}-batchda to'xtadi (statement ${index}-${rangeEnd}). Qayta urinish xavfsiz.`,
+          `Narx yangilash ${batch}/${batches}-batchda to'xtadi (statement ${index}-${rangeEnd}): ${reason}. Qayta urinish xavfsiz.`,
         );
-        (batchError as any).cause = error;
+        (batchError as any).cause = lastError;
         throw batchError;
       }
     }

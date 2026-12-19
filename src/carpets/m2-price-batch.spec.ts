@@ -50,7 +50,7 @@ describe('m2 price batch update', () => {
     service = module.get<CarpetsService>(CarpetsService);
   });
 
-  it('splits a large collection into batches of at most 100 statements', async () => {
+  it('splits a large collection into batches of at most 50 statements', async () => {
     prisma.carpet.findMany.mockResolvedValue(
       Array.from({ length: 250 }, (_, index) => carpetRow(`c${index}`)),
     );
@@ -60,28 +60,40 @@ describe('m2 price batch update', () => {
       m2Price: 1000,
     } as any);
 
-    // 250 carpets x 2 statements = 500 statements -> 5 batches.
-    expect(tx).toHaveBeenCalledTimes(5);
+    // 250 carpets x 2 statements = 500 statements -> 10 batches.
+    expect(tx).toHaveBeenCalledTimes(10);
     for (const call of tx.mock.calls) {
-      expect(call[0].length).toBeLessThanOrEqual(100);
+      expect(call[0].length).toBeLessThanOrEqual(50);
     }
     expect(result.updatedCount).toBe(250);
   });
 
-  it('reports the failing batch and keeps earlier batches committed', async () => {
+  it('retries a transiently failing batch and finishes the whole update', async () => {
     prisma.carpet.findMany.mockResolvedValue(
-      Array.from({ length: 250 }, (_, index) => carpetRow(`c${index}`)),
+      Array.from({ length: 100 }, (_, index) => carpetRow(`c${index}`)),
     );
-    tx.mockResolvedValueOnce([])
-      .mockRejectedValueOnce(new Error('database timeout'))
-      .mockResolvedValue([]);
+    // 200 statements -> 4 batches; the first attempt of batch 1 fails once.
+    tx.mockRejectedValueOnce(new Error('pool timeout')).mockResolvedValue([]);
 
     await expect(
       service.updateM2PriceByNames({ names: ['Test'], m2Price: 1000 } as any),
-    ).rejects.toThrow(/2\/5-batchda/);
+    ).resolves.toMatchObject({ updatedCount: 100 });
 
-    // First batch committed, second one failed, nothing after it ran.
-    expect(tx).toHaveBeenCalledTimes(2);
+    expect(tx).toHaveBeenCalledTimes(5);
+  });
+
+  it('reports the failing batch with its real reason after retries', async () => {
+    prisma.carpet.findMany.mockResolvedValue(
+      Array.from({ length: 250 }, (_, index) => carpetRow(`c${index}`)),
+    );
+    tx.mockResolvedValueOnce([]).mockRejectedValue(new Error('database timeout'));
+
+    await expect(
+      service.updateM2PriceByNames({ names: ['Test'], m2Price: 1000 } as any),
+    ).rejects.toThrow(/2\/10-batchda.*database timeout/);
+
+    // First batch committed, the second one failed all 3 attempts.
+    expect(tx).toHaveBeenCalledTimes(4);
   });
 
   it('skips carpet writes when the price is already correct', async () => {
