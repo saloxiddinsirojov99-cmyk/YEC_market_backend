@@ -1331,6 +1331,83 @@ export class CarpetsService implements OnModuleInit {
     };
   }
 
+  /**
+   * "Mashhur gilamlar": 10 ready-made carpets ranked by real likes
+   * (likes DESC, latest like DESC as tie-breaker). When fewer than 10 have
+   * likes, the rest is filled with random eligible ready-made carpets.
+   */
+  async findMostLiked() {
+    const eligibleWhere: any = {
+      isArchived: false,
+      type: { in: ['READY', 'RETURN_READY'] },
+      OR: [
+        { description: null },
+        { NOT: { description: { contains: METRAJ_TAG } } },
+      ],
+      AND: [
+        {
+          OR: [
+            { inventoryItems: { some: { inventoryStatus: CarpetInventoryStatus.ACTIVE } } },
+            { inventoryItems: { none: {} } },
+          ],
+        },
+      ],
+    };
+
+    const eligible = await this.prisma.carpet.findMany({
+      where: eligibleWhere,
+      select: { id: true },
+    });
+    const eligibleIds = eligible.map((row) => row.id);
+
+    const aggregates = await this.prisma.carpetLike.groupBy({
+      by: ['carpetId'],
+      where: { carpetId: { in: eligibleIds } },
+      _count: { carpetId: true },
+      _max: { createdAt: true },
+    });
+
+    const ranked = aggregates
+      .map((row) => ({
+        id: row.carpetId,
+        likes: row._count.carpetId,
+        latest: row._max.createdAt ? row._max.createdAt.getTime() : 0,
+      }))
+      .sort((a, b) => b.likes - a.likes || b.latest - a.latest)
+      .slice(0, 10)
+      .map((row) => row.id);
+
+    if (ranked.length < 10) {
+      const chosen = new Set(ranked);
+      const pool = eligibleIds.filter((id) => !chosen.has(id));
+      for (let index = pool.length - 1; index > 0; index -= 1) {
+        const swap = Math.floor(Math.random() * (index + 1));
+        [pool[index], pool[swap]] = [pool[swap], pool[index]];
+      }
+      ranked.push(...pool.slice(0, 10 - ranked.length));
+    }
+
+    const rows = await this.prisma.carpet.findMany({
+      where: { id: { in: ranked } },
+      include: {
+        category: true,
+        rollInventories: true,
+        inventoryItems: {
+          where: { inventoryStatus: CarpetInventoryStatus.ACTIVE },
+        },
+      },
+    });
+    const byId = new Map(rows.map((row) => [row.id, row]));
+
+    return {
+      items: ranked
+        .map((id) => byId.get(id))
+        .filter(Boolean)
+        .map((row) => this.transformCarpetResponse(row)),
+      meta: { page: 1, limit: 10, total: ranked.length, totalPages: 1 },
+    };
+  }
+
   async findOne(id: string, userId?: string, role?: string) {
     const carpet = await this.prisma.carpet.findUnique({
       where: { id },

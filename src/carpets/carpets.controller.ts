@@ -208,6 +208,13 @@ export class CarpetsController {
     return this.carpetsService.findMostSearched();
   }
 
+  @ApiOperation({ summary: "Mashhur gilamlar bo'limi uchun 10 ta tayyor gilam" })
+  @Public()
+  @Get('most-liked')
+  getMostLiked() {
+    return this.carpetsService.findMostLiked();
+  }
+
   @ApiOperation({ summary: 'Bitta gilamni olish' })
   @ApiResponse({ status: 200, description: "Gilam ma'lumoti." })
   @Public()
