@@ -7,6 +7,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '@prisma/client';
+import { existsSync, readFileSync } from 'fs';
 import { Pool, PoolConfig } from 'pg';
 
 export type SafeDbInfo = {
@@ -88,6 +89,31 @@ export function parseSafeDbInfo(
 /**
  * Builds pg.Pool configuration with optimal timeouts, pool size and SSL for cloud DBs
  */
+/**
+ * Reads the database CA certificate (e.g. Aiven's `ca.pem`) from the path in
+ * `DATABASE_CA_CERT_PATH`. On Render, Secret Files are mounted read-only under
+ * `/etc/secrets/`, so `DATABASE_CA_CERT_PATH=/etc/secrets/aiven-ca.pem`.
+ * Returns null when no certificate is configured.
+ */
+export function loadDatabaseCaCertificate(): string | null {
+  const candidates = [
+    process.env.DATABASE_CA_CERT_PATH,
+    process.env.AIVEN_CA_CERT_PATH,
+    '/etc/secrets/aiven-ca.pem',
+  ].filter((value): value is string => Boolean(value));
+
+  for (const candidate of candidates) {
+    try {
+      if (!existsSync(candidate)) continue;
+      const pem = readFileSync(candidate, 'utf8').trim();
+      if (pem.includes('BEGIN CERTIFICATE')) return pem;
+    } catch {
+      // Ignore unreadable certificates and keep the next candidate.
+    }
+  }
+  return null;
+}
+
 export function buildPoolConfig(
   connectionString: string,
   maxConnections = 20,
@@ -103,19 +129,30 @@ export function buildPoolConfig(
   try {
     const u = new URL(cleaned);
     const host = u.hostname.toLowerCase();
+    const isAiven = host.includes('aivencloud.com');
     const isCloudHost =
+      isAiven ||
       host.includes('neon.tech') ||
       host.includes('neon.build') ||
       host.includes('supabase.co') ||
       host.includes('render.com') ||
       host.includes('amazonaws.com');
     const sslParam = u.searchParams.get('sslmode') || u.searchParams.get('ssl');
+    const caCertificate = loadDatabaseCaCertificate();
 
-    // Cloud PostgreSQL (especially Neon) requires TLS connection
-    if (isCloudHost || sslParam === 'require' || sslParam === 'true') {
-      config.ssl = {
-        rejectUnauthorized: false,
-      };
+    if (caCertificate) {
+      // Full TLS verification against the provided CA - never disabled.
+      u.searchParams.delete('sslmode');
+      u.searchParams.delete('ssl');
+      config.connectionString = u.toString();
+      config.ssl = { ca: caCertificate, rejectUnauthorized: true };
+    } else if (isAiven) {
+      // Aiven requires TLS; without its CA we keep verification ON and let the
+      // connection fail loudly instead of silently trusting any certificate.
+      config.ssl = { rejectUnauthorized: true };
+    } else if (isCloudHost || sslParam === 'require' || sslParam === 'true') {
+      // Existing behaviour for hosts whose chains are not pinned here.
+      config.ssl = { rejectUnauthorized: false };
     }
   } catch {
     // If URL parsing fails, pass cleaned string directly to pg
