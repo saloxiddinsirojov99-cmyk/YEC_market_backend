@@ -1,6 +1,10 @@
 import { BadRequestException } from '@nestjs/common';
 import { ProductType, Shape, CarpetType } from '@prisma/client';
 import { CreateCarpetDto } from './dto/create-carpet.dto';
+import {
+  formatDimension,
+  parseReadySizeToMm,
+} from '../common/utils/carpet-size.util';
 
 export function normalizeHeader(h: unknown): string {
   if (h === undefined || h === null) return '';
@@ -198,6 +202,17 @@ export function buildCreateDto(row: Record<string, unknown>): CreateCarpetDto {
     'uzunligi',
     'длина',
   ]);
+  const rawSize = getRowValueByAliases(row, [
+    'razmer',
+    "o'lcham",
+    'o‘lcham',
+    'olcham',
+    'olchami',
+    'size',
+    'sizes',
+    'ўлчами',
+    'размер',
+  ]);
   const rawAppearance = getRowValueByAliases(row, [
     'куриниши',
     'appearance',
@@ -246,7 +261,18 @@ export function buildCreateDto(row: Record<string, unknown>): CreateCarpetDto {
   const { cleanName, weightKg, pileHeight } = parseProductName(name);
   const { productType, shape } = normalizeEnums(appearance);
   const isRoll = productType === ProductType.METRAJ;
-  const { widthMm, lengthMm } = parseDimensions(rawWidth, rawLength, isRoll);
+  let { widthMm, lengthMm } = parseDimensions(rawWidth, rawLength, isRoll);
+
+  // Excel rows sometimes only carry a size column ("200 SM X 300 SM",
+  // "250x600", "2,5x3,5"). For READY carpets derive mm from it when the
+  // width/length columns are missing - widthMm/lengthMm stay millimetres.
+  if (!isRoll && (widthMm <= 0 || lengthMm <= 0)) {
+    const fromSize = parseReadySizeToMm(rawSize as string);
+    if (fromSize.widthMm > 0 && fromSize.lengthMm > 0) {
+      widthMm = fromSize.widthMm;
+      lengthMm = fromSize.lengthMm;
+    }
+  }
 
   if (widthMm <= 0)
     throw new BadRequestException("Eni 0 dan katta bo'lishi shart.");
@@ -295,10 +321,11 @@ export function buildCreateDto(row: Record<string, unknown>): CreateCarpetDto {
   dto.stock = 1;
   dto.type =
     productType === ProductType.METRAJ ? CarpetType.ROLL : CarpetType.READY;
+  // Canonical metre string for READY ("2.5x6"); rolls keep "ROLL".
   dto.size =
     productType === ProductType.METRAJ
       ? 'ROLL'
-      : `${widthMm / 10}x${lengthMm / 10}`;
+      : formatDimension(`${widthMm / 10}x${lengthMm / 10}`);
   dto.weightKg = weightKg !== null ? weightKg : undefined;
   dto.pileHeight = pileHeight !== null ? pileHeight : undefined;
 

@@ -29,6 +29,7 @@ import {
   visualKey,
 } from './recommendation.util';
 import { normalizeCarpetName } from '../common/utils/carpet-name.util';
+import { formatDimension } from '../common/utils/carpet-size.util';
 import { existsSync, readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
 import {
@@ -624,7 +625,9 @@ export class CarpetsService implements OnModuleInit {
               sku,
               widthMm: dto.widthMm,
               lengthMm: dto.lengthMm,
-              size: dto.size || `${dto.widthMm / 1000}x${dto.lengthMm / 1000}`,
+              size:
+                dto.size ||
+                formatDimension(`${dto.widthMm / 1000}x${dto.lengthMm / 1000}`),
               piecePrice: dto.price !== undefined ? dto.price : 0,
               selectedArea: (dto.widthMm * dto.lengthMm) / 1000000,
               inventoryStatus: CarpetInventoryStatus.ACTIVE,
@@ -3154,18 +3157,14 @@ export class CarpetsService implements OnModuleInit {
     }
 
     const sizeVal = (dto as any).size;
-    if (sizeVal) {
-      const nums =
-        String(sizeVal)
-          .match(/(\d+(\.\d+)?)/g)
-          ?.map(Number) || [];
-      if (nums.length >= 2) {
-        // Sort to ensure smaller dimension comes first
-        nums.sort((a, b) => a - b);
-        // Convert to cm if < 15 (assuming meters)
-        const normalized = nums.map((n) => (n < 15 ? n * 100 : n));
-        updates.size = `${normalized[0]}x${normalized[1]}`;
-      }
+    // READY sizes are stored as canonical metres ("2.5x6"). Rolls keep their
+    // roll representation ("ROLL") untouched.
+    const isRoll =
+      (dto as any).type === 'ROLL' || (dto as any).productType === 'METRAJ';
+    if (sizeVal && !isRoll) {
+      const normalizedSize = formatDimension(String(sizeVal));
+      // Only touch two-dimensional sizes; single values (roll widths) stay.
+      if (normalizedSize.includes('x')) updates.size = normalizedSize;
     }
 
     return updates;
