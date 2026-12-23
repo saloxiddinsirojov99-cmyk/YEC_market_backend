@@ -12,6 +12,7 @@ import rateLimit from 'express-rate-limit';
 import { json, urlencoded } from 'express';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { TimeoutInterceptor } from './common/interceptors/timeout.interceptor';
+import { RequestTimingInterceptor } from './common/interceptors/request-timing.interceptor';
 
 type ValidationErrorNode = {
   property: string;
@@ -364,6 +365,7 @@ export function setupApp(app: INestApplication): void {
   );
 
   const requestTimeoutMs = Number(process.env.REQUEST_TIMEOUT_MS || 45000);
+  app.useGlobalInterceptors(new RequestTimingInterceptor());
   app.useGlobalInterceptors(new TimeoutInterceptor(requestTimeoutMs));
   app.useGlobalPipes(
     new ValidationPipe({

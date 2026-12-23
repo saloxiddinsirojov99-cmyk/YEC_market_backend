@@ -9,6 +9,7 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '@prisma/client';
 import { existsSync, readFileSync } from 'fs';
 import { Pool, PoolConfig } from 'pg';
+import { getRequestId } from '../common/request-context';
 
 export type SafeDbInfo = {
   configured: boolean;
@@ -190,9 +191,31 @@ export class PrismaService
 
     const pool = new Pool(poolConfig);
     const adapter = new PrismaPg(pool);
-    super({ adapter });
+    super({ adapter, log: [{ emit: 'event', level: 'query' }] });
 
     this.pool = pool;
+
+    // Diagnostics: slow SQL only (never the SQL text or its parameters).
+    (this as any).$on?.('query', (event: any) => {
+      const durationMs = Number(event?.duration ?? 0);
+      if (!Number.isFinite(durationMs) || durationMs < 1000) return;
+      const operation =
+        String(event?.query ?? '').trim().split(/\s+/)[0]?.slice(0, 12) ?? 'SQL';
+      const reqId = getRequestId();
+      this.logger.warn(
+        `[slow-query]${reqId ? ` reqId=${reqId}` : ''} durationMs=${Math.round(durationMs)} op=${operation}`,
+      );
+    });
+
+    // Diagnostics: connection-pool pressure, measured separately from SQL.
+    this.pool.on('acquire', () => {
+      const waiting = (this.pool as any).waitingCount ?? 0;
+      if (waiting > 0) {
+        this.logger.warn(
+          `[db-pool] waiting=${waiting} total=${this.pool.totalCount} idle=${this.pool.idleCount}`,
+        );
+      }
+    });
     this.rawConnectionString = rawUrl;
 
     const safeInfo = parseSafeDbInfo(rawUrl, false);
