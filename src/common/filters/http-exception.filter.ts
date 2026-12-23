@@ -228,6 +228,17 @@ export class HttpExceptionFilter implements ExceptionFilter {
       };
     }
 
+    // Transient connection-level failures: the database temporarily ran out of
+    // connections or the socket timed out. These are not programming errors,
+    // so they must not be reported as 500.
+    if (code === 'P2037' || code === 'P2024' || code === 'P1008') {
+      return {
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        message:
+          "Ma'lumotlar bazasi vaqtincha band. Iltimos, birozdan so'ng qayta urinib ko'ring.",
+      };
+    }
+
     return {
       status: HttpStatus.INTERNAL_SERVER_ERROR,
       message: "Ma'lumotlar bazasida ichki xatolik yuz berdi.",

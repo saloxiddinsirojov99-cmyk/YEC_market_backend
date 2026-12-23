@@ -1806,26 +1806,33 @@ export class CarpetsService implements OnModuleInit {
     });
     const orderedCategories = shuffle(categories);
 
-    const perCategory = await Promise.all(
-      orderedCategories.map(async (category) => {
-        const rows = await this.prisma.carpet.findMany({
-          where: {
-            AND: [
-              this.recommendationBaseWhere(),
-              { id: { not: id } },
-              { categoryId: category.id },
-            ],
-          },
-          include: this.recommendationInclude(),
-          orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
-          take: 12,
-        });
-        const visible = rows.filter((row) => this.isRecommendationVisible(row));
-        return pickDistinct(shuffle(visible), 2, (row) =>
-          visualKey(row as any),
-        );
-      }),
-    );
+    // One query for every category instead of one query per category. The
+    // product page already calls five recommendation sections at once, and the
+    // per-category fan-out was opening up to 8 database connections in a
+    // single request, exhausting the pool under load (transient 500s).
+    const rows = await this.prisma.carpet.findMany({
+      where: {
+        AND: [this.recommendationBaseWhere(), { id: { not: id } }],
+      },
+      include: this.recommendationInclude(),
+      orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+      take: Math.max(200, limit * 20),
+    });
+
+    const byCategory = new Map<string, any[]>();
+    for (const row of rows) {
+      const key = String(row.categoryId ?? '');
+      const list = byCategory.get(key);
+      if (list) list.push(row);
+      else byCategory.set(key, [row]);
+    }
+
+    const perCategory = orderedCategories.map((category) => {
+      const list = (byCategory.get(category.id) ?? []).filter((row) =>
+        this.isRecommendationVisible(row),
+      );
+      return pickDistinct(shuffle(list), 2, (row) => visualKey(row as any));
+    });
 
     const merged: any[] = [];
     // Interleave categories so the first cards are already diverse.
@@ -1839,14 +1846,6 @@ export class CarpetsService implements OnModuleInit {
       String(row.name ?? row.id).trim().toLowerCase(),
     );
     if (picked.length < limit) {
-      const rows = await this.prisma.carpet.findMany({
-        where: {
-          AND: [this.recommendationBaseWhere(), { id: { not: id } }],
-        },
-        include: this.recommendationInclude(),
-        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
-        take: 120,
-      });
       const visible = rows.filter(
         (row) =>
           this.isRecommendationVisible(row) &&
