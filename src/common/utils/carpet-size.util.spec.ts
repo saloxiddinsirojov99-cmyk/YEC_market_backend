@@ -46,6 +46,7 @@ describe('carpet-size.util', () => {
     it('routes ready and roll sizes', () => {
       expect(formatCarpetSize('250x600', false)).toBe('2.5x6');
       expect(formatCarpetSize(80, true)).toBe('80 sm');
+      expect(formatCarpetSize('ROLL', true)).toBe('ROLL');
     });
   });
 

@@ -92,5 +92,7 @@ export function formatCarpetSize(
   value: string | number | null | undefined,
   isRoll = false,
 ): string {
-  return isRoll ? formatRollSize(value) : formatDimension(value);
+  const formatted = isRoll ? formatRollSize(value) : formatDimension(value);
+  // Keep non-numeric labels such as "ROLL" visible.
+  return formatted || (value === null || value === undefined ? '' : String(value).trim());
 }
