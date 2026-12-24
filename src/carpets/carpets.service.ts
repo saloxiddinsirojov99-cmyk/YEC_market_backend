@@ -23,7 +23,9 @@ import { UpdateCarpetM2PriceDto } from './dto/update-carpet-m2-price.dto';
 import {
   closestWidth,
   getProductDimensions,
+  metrajItemsPerGroup,
   pickDistinct,
+  resolveMetrajTargets,
   sharesDimension,
   shuffle,
   visualKey,
@@ -1675,27 +1677,11 @@ export class CarpetsService implements OnModuleInit {
     const opened = await this.loadRecommendableCarpet(id);
     const dims = getProductDimensions(opened as any);
 
-    let targets: number[] = [];
-    if (dims.kind === 'READY') {
-      // Use the primary variant's real size (e.g. 3x4 -> 3 m and 4 m groups)
-      // instead of mixing every variant of the same carpet.
-      const primary = dims.pairs[0];
-      targets = primary
-        ? [primary.widthCm, primary.lengthCm].filter(
-            (value) => value >= 60 && value <= 500,
-          )
-        : [];
-    } else {
-      // The section is about 3 m and 4 m rolls; a roll product has no single
-      // piece dimension to derive them from.
-      targets = [300, 400];
-    }
-
-    targets = Array.from(new Set(targets)).slice(0, 2);
-    if (targets.length === 0) targets = [300, 400];
-    if (targets.length === 1) {
-      targets.push(Math.min(500, targets[0] + 100));
-    }
+    // Target widths come from the opened piece: every side that does not
+    // exceed 4 m. 4x6 -> the 400 cm group only, 2x3 -> 200 + 300,
+    // 3x4 -> 300 + 400. Roll products keep the fixed 3 m / 4 m groups.
+    const targets = resolveMetrajTargets(dims);
+    if (targets.length === 0) return { groups: [] };
 
     const availableWidths = await this.getAvailableRollWidths();
 
@@ -1761,8 +1747,10 @@ export class CarpetsService implements OnModuleInit {
       }
 
       const candidates = shuffle(Array.from(byCarpet.values()));
-      const picked = pickDistinct(candidates, 2, ({ carpet }) =>
-        visualKey(carpet),
+      const picked = pickDistinct(
+        candidates,
+        metrajItemsPerGroup(targets.length),
+        ({ carpet }) => visualKey(carpet),
       );
       picked.forEach(({ carpet }) => usedIds.add(carpet.id));
 

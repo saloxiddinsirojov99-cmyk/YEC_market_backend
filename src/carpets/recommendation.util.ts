@@ -157,6 +157,28 @@ export function getProductDimensions(
   };
 }
 
+/**
+ * Target roll widths (cm) for the metraj-widths section, derived from the
+ * opened product: every side that does not exceed 4 m becomes a target.
+ *   4x6 -> [400], 2x3 -> [200, 300], 3x4 -> [300, 400]
+ * Roll products keep the fixed 3 m / 4 m groups (they have no piece size).
+ * An empty array means no groups at all.
+ */
+export function resolveMetrajTargets(dims: ProductDimensionInfo): number[] {
+  if (dims.kind !== 'READY') return [300, 400];
+  const primary = dims.pairs[0];
+  if (!primary) return [];
+  const sides = [primary.widthCm, primary.lengthCm].filter(
+    (value) => value >= 60 && value <= 400,
+  );
+  return Array.from(new Set(sides)).slice(0, 2);
+}
+
+/** Items shown across the section: 4 in total (4 for a single group, 2+2 for two). */
+export function metrajItemsPerGroup(targetCount: number): number {
+  return targetCount === 1 ? 4 : 2;
+}
+
 export function sharesDimension(
   a: ProductDimensionInfo,
   b: ProductDimensionInfo,
