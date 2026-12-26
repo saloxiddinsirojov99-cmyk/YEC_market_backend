@@ -10,6 +10,7 @@ import {
   MinLength,
   IsInt,
   IsEnum,
+  IsIn,
 } from 'class-validator';
 import { CarpetType } from '@prisma/client';
 
@@ -141,4 +142,13 @@ export class UpdateCarpetDto {
   @IsInt({ message: "Tuk balandligi butun son bo'lishi kerak." })
   @IsPositive({ message: "Tuk balandligi 0 dan katta bo'lishi kerak." })
   pileHeight?: number;
+
+  @ApiPropertyOptional({
+    enum: ['HTECH', 'GULLIK', 'UNSURE'],
+    example: 'UNSURE',
+    description: 'METRAJ naqsh turi (AI atributi)',
+  })
+  @IsOptional()
+  @IsIn(['HTECH', 'GULLIK', 'UNSURE'])
+  patternType?: 'HTECH' | 'GULLIK' | 'UNSURE';
 }

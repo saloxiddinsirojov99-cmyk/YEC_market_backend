@@ -599,6 +599,7 @@ export class CarpetsService implements OnModuleInit {
           designCode: dto.designCode,
           weightKg: dto.weightKg !== undefined ? dto.weightKg : null,
           pileHeight: dto.pileHeight !== undefined ? dto.pileHeight : null,
+          patternType: dto.patternType ?? null,
           ...((dto as any)._catalogDesignId
             ? {
                 catalogDesign: {
@@ -2160,6 +2161,9 @@ export class CarpetsService implements OnModuleInit {
     }
     if (dto.price !== undefined) {
       updateData.price = dto.price;
+    }
+    if (dto.patternType !== undefined) {
+      updateData.patternType = dto.patternType;
     }
 
     const rollDtoWidthCm: number | undefined = (dto as any).widthCm;
