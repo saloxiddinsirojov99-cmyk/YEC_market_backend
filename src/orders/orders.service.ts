@@ -509,7 +509,7 @@ export class OrdersService implements OnModuleInit {
                     selectedWidthCm = originalItem.widthCm;
                     selectedLengthCm = originalItem.lengthCm;
                     selectedArea = area;
-                    finalPrice = Math.round(basePrice * area);
+                    finalPrice = Math.round(item.unitPriceAfterPromo * area);
                   }
                 }
 
