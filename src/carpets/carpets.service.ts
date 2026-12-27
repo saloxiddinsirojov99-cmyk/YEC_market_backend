@@ -5,6 +5,7 @@ import {
   NotFoundException,
   OnModuleInit,
   ForbiddenException,
+  Logger,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
@@ -158,6 +159,7 @@ const buildSizePatterns = (a: number, b: number): string[] => {
 
 @Injectable()
 export class CarpetsService implements OnModuleInit {
+  private readonly logger = new Logger(CarpetsService.name);
   private collectionPriceOverrideMap = new Map<string, number>();
 
   constructor(
@@ -1593,11 +1595,131 @@ export class CarpetsService implements OnModuleInit {
    * Exactly `limit` products of the same kind (metraj vs ready) that share a
    * real dimension with the opened product.
    */
+  /**
+   * ROLL variant of "Shunga o'xshash gilamlar":
+   *  - same width first, prioritizing the opened carpet's patternType
+   *  - up to `limit` distinct-image carpets, filling from other roll widths
+   *    when the same width has too few designs
+   *  - logs candidate counts after every filter stage for diagnostics
+   */
+  private async findSameDimensionRollRecommendations(
+    opened: any,
+    dims: ReturnType<typeof getProductDimensions>,
+    limit: number,
+  ) {
+    const base = this.recommendationBaseWhere();
+    const stage0 = await this.prisma.carpet.count();
+    const stage1 = await this.prisma.carpet.count({ where: base });
+    const stage2 = await this.prisma.carpet.count({
+      where: { AND: [base, { id: { not: opened.id } }] },
+    });
+    const stage3 = await this.prisma.carpet.count({
+      where: {
+        AND: [
+          base,
+          { id: { not: opened.id } },
+          { type: { in: ['ROLL', 'RETURN_ROLL'] } },
+        ],
+      },
+    });
+
+    const rows = await this.prisma.carpet.findMany({
+      where: {
+        AND: [
+          base,
+          { id: { not: opened.id } },
+          { type: { in: ['ROLL', 'RETURN_ROLL'] } },
+        ],
+      },
+      select: {
+        id: true,
+        name: true,
+        designCode: true,
+        images: true,
+        patternType: true,
+        type: true,
+        productType: true,
+        isArchived: true,
+        description: true,
+        rollInventories: {
+          select: {
+            widthCm: true,
+            currentLengthCm: true,
+            reservedLengthCm: true,
+          },
+        },
+        inventoryItems: {
+          where: { inventoryStatus: CarpetInventoryStatus.ACTIVE },
+          select: { size: true, widthMm: true, lengthMm: true },
+        },
+        _count: { select: { inventoryItems: true } },
+      },
+      take: 500,
+    });
+
+    const visible = rows.filter((row) => this.isRecommendationVisible(row));
+    const sameWidthSet = new Set(dims.widthsCm);
+    const sameWidth = visible.filter((row: any) =>
+      (row.rollInventories ?? []).some((r: any) =>
+        sameWidthSet.has(Number(r.widthCm)),
+      ),
+    );
+    const openedPattern = opened.patternType ?? null;
+    const samePattern = openedPattern
+      ? visible.filter((row: any) => row.patternType === openedPattern)
+      : [];
+
+    const imageKey = (row: any): string =>
+      String(row.images?.[0] ?? row.designCode ?? row.id)
+        .trim()
+        .toLowerCase();
+    const openedImageKey = imageKey(opened);
+
+    // Ranking: same width + same patternType, same width, same patternType,
+    // then any other visible ROLL — all with different images.
+    const score = (row: any): number => {
+      const isSameWidth = (row.rollInventories ?? []).some((r: any) =>
+        sameWidthSet.has(Number(r.widthCm)),
+      );
+      const isSamePattern = Boolean(
+        openedPattern && row.patternType === openedPattern,
+      );
+      if (isSameWidth && isSamePattern) return 0;
+      if (isSameWidth) return 1;
+      if (isSamePattern) return 2;
+      return 3;
+    };
+
+    const buckets: any[][] = [[], [], [], []];
+    for (const row of visible) {
+      if (imageKey(row) === openedImageKey) continue;
+      buckets[score(row)].push(row);
+    }
+    const ranked = buckets.flatMap((bucket) => shuffle(bucket));
+    const picked = pickDistinct(ranked, limit, imageKey);
+
+    this.logger.debug(
+      `same-dimensions(ROLL ${opened.id}): all=${stage0} base=${stage1} notSelf=${stage2} roll=${stage3} visible=${visible.length} sameWidth=${sameWidth.length} samePattern=${samePattern.length} picked=${picked.length}`,
+    );
+    return this.toRecommendationList(picked, limit);
+  }
+
   async findSameDimensionRecommendations(id: string, limit = 10) {
     const opened = await this.loadRecommendableCarpet(id);
     const dims = getProductDimensions(opened as any);
     if (dims.keys.length === 0 && dims.widthsCm.length === 0) {
       return this.toRecommendationList([], limit);
+    }
+
+    // ROLL products need their own path: the old strict width filter leaves
+    // almost no candidates (e.g. 400cm width has only 1 other roll in DB).
+    // READY below stays completely unchanged.
+    if (dims.kind === 'ROLL') {
+      return this.findSameDimensionRollRecommendations(
+        opened as any,
+        dims,
+        limit,
+      );
     }
 
     const mmPairs = dims.pairs.map((pair) => ({
@@ -1613,34 +1735,19 @@ export class CarpetsService implements OnModuleInit {
       ),
     );
 
-    const dimensionFilter: any =
-      dims.kind === 'ROLL'
-        ? {
-            type: { in: ['ROLL', 'RETURN_ROLL'] },
-            rollInventories: {
-              some: {
-                widthCm: {
-                  in: dims.widthsCm.length
-                    ? dims.widthsCm
-                    : dims.pairs.map((pair) => pair.widthCm),
-                },
-              },
-            },
-          }
-        : {
-            type: { in: ['READY', 'RETURN_READY'] },
-            inventoryItems: {
-              some: {
-                inventoryStatus: CarpetInventoryStatus.ACTIVE,
-                OR: [
-                  ...mmPairs,
-                  ...(openedSizes.length
-                    ? [{ size: { in: openedSizes } }]
-                    : []),
-                ],
-              },
-            },
-          };
+    // READY path only (ROLL is handled by findSameDimensionRollRecommendations).
+    const dimensionFilter: any = {
+      type: { in: ['READY', 'RETURN_READY'] },
+      inventoryItems: {
+        some: {
+          inventoryStatus: CarpetInventoryStatus.ACTIVE,
+          OR: [
+            ...mmPairs,
+            ...(openedSizes.length ? [{ size: { in: openedSizes } }] : []),
+          ],
+        },
+      },
+    };
 
     const rows = await this.prisma.carpet.findMany({
       where: {
