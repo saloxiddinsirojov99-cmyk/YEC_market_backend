@@ -1637,6 +1637,9 @@ export class CarpetsService implements OnModuleInit {
         designCode: true,
         images: true,
         patternType: true,
+        price: true,
+        material: true,
+        discountPercent: true,
         type: true,
         productType: true,
         isArchived: true,
@@ -1646,6 +1649,7 @@ export class CarpetsService implements OnModuleInit {
             widthCm: true,
             currentLengthCm: true,
             reservedLengthCm: true,
+            pricePerM2: true,
           },
         },
         inventoryItems: {
