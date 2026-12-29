@@ -25,6 +25,7 @@ import { HealthController } from './health/health.controller';
 import { AiModule } from './ai/ai.module';
 import { BaskoModule } from './basko/basko.module';
 import { MediaModule } from './media/media.module';
+import { RoomPlanModule } from './room-plan/room-plan.module';
 
 import { KeepAliveService } from './health/keep-alive.service';
 
@@ -70,6 +71,7 @@ const uploadsDir = resolveUploadsDir();
     AiModule,
     BaskoModule,
     MediaModule,
+    RoomPlanModule,
   ],
   providers: [
     KeepAliveService,

@@ -208,8 +208,10 @@ export function setupApp(app: INestApplication): void {
     'https://yecmarket.uz',
     'http://localhost:3000',
     'http://localhost:3002',
+    'http://localhost:3100',
     'http://127.0.0.1:3000',
     'http://127.0.0.1:3002',
+    'http://127.0.0.1:3100',
   ];
   const envOrigins = [
     process.env.FRONTEND_URL || '',
